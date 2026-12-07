@@ -6,11 +6,28 @@ import math
 import os
 import re
 import sys
+import shutil
+import hashlib
 import winreg
-from dataclasses import dataclass
 from typing import Any
+from pathlib import Path
+from trading_core.securities import (normalize_code, parse_order_quantity, normalize_order_side,
+    market_name, market_key, default_board_lot, is_tradable_security,
+    buy_quantity_rule, sell_quantity_rule)
+from trading_core.matching import quote_limit_price, signal_confirmation_error
+from trading_core.storage import MarketDatabase
+from trading_core.order_engine import match_pending_orders
+from trading_core.engine import TradingEngine
+from trading_core.market_worker import MarketDataCoordinator
+from trading_core.surge_alerts import SurgeAlert
+from trading_core.surge_worker import SurgeAlertCoordinator
+from data_manager_ui import DataManagerPanel
+from ai_workspace import AiWorkspaceMixin
 
 import requests
+from trading_core.models import Quote, MoneyFlow, DailyKLine, IntradayPoint
+from trading_core.providers import QuoteService, eastmoney_secid
+from trading_core.account import PortfolioLedger
 import StockWidget as LegacyStockWidget
 from app_theme import configure_light_theme
 from local_strategy_panel import LocalStrategyPanel
@@ -48,6 +65,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QSystemTrayIcon,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -56,7 +74,7 @@ from PySide6.QtWidgets import (
 
 
 APP_NAME = "StockTradingSim"
-APP_VERSION = "3.3.0"
+APP_VERSION = "4.1.0"
 DISPLAY_NAME = "AIStockSim - AI模拟炒股及摸鱼盯盘工具"
 CONFIG_DIR = os.path.abspath(os.getenv("AISTOCKSIM_DATA_DIR") or os.path.join(os.getenv("APPDATA") or os.path.expanduser("~"), APP_NAME))
 CONFIG_FILE = os.path.join(CONFIG_DIR, "portfolio.json")
@@ -67,6 +85,31 @@ CODEX_KLINE_FILE = os.path.join(CONFIG_DIR, "codex_kline_history.json")
 TRADING_CALENDAR_FILE = os.path.join(CONFIG_DIR, "trading_calendar.json")
 COMPACT_CONFIG_FILE = os.path.join(CONFIG_DIR, "compact_config.json")
 ICON_FILE = "StockWidget.ico"
+DEFAULT_COMPACT_APPEARANCE = {
+    "code_visible": False,
+    "name_visible": False,
+    "price_visible": True,
+    "change_visible": False,
+    "change_pct_visible": True,
+    "b1s1_visible": False,
+    "commi_visible": False,
+    "vol_visible": False,
+    "amount_visible": False,
+    "avg_visible": False,
+    "time_visible": False,
+    "kline_visible": False,
+    "header_visible": False,
+    "grid_visible": False,
+    "surge_alerts_enabled": True,
+    "fg": "#515151",
+    "bg": {"r": 0, "g": 0, "b": 0, "a": 3},
+    "opacity_pct": 39,
+    "font_family": "Microsoft YaHei",
+    "font_size": 10,
+    "line_extra_px": 5,
+    "default_color": False,
+    "display_limit": 4,
+}
 DEFAULT_HK_BOARD_LOTS = {
     "hk00700": 100,
     "hk00941": 500,
@@ -77,6 +120,10 @@ REFRESH_INTERVAL_OPTIONS = [1, 2, 3, 5, 10, 15, 30, 60]
 BACKGROUND_REFRESH_SECONDS = 30
 IDLE_REFRESH_SECONDS = 60
 CODEX_POLL_SECONDS = 5
+WATCH_SURGE_EVENT = "market.surge"
+WATCH_SURGE_CONTEXT_EVENT = "market.surge_context"
+WATCH_SURGE_CLOCK = dt.timezone(dt.timedelta(hours=8))
+WATCH_SURGE_DISPLAY = dt.timedelta(seconds=90)
 MARKET_GATE_CODES = ["sh000001", "sz399001", "sz399006"]
 MAX_PENDING_PER_CODE = 3
 STRATEGY_LIBRARY = [
@@ -179,6 +226,13 @@ DEFAULT_ENABLED_STRATEGY_IDS = [
     item["id"] for item in STRATEGY_LIBRARY if item.get("default_enabled", True)
 ]
 STRATEGY_LIBRARY_BY_ID = {item["id"]: item for item in STRATEGY_LIBRARY}
+STRATEGY_FAMILIES = (
+    ("chanlun", "缠论 / 缠中说禅", ("chan_daily",), ("local_structure",)),
+    ("canslim", "CAN SLIM / 笑傲股市", ("market_gate", "canslim_radar"), ("market_gate", "canslim_radar")),
+    ("general", "通用执行与复盘",
+     ("buy_point_discipline", "sell_discipline", "intraday_vwap_execution", "portfolio_risk", "review_expectancy"),
+     ("market_rows", "rebalance_suggestions", "recent_trade_quality")),
+)
 DEFAULT_AI_PIPELINE = [
     {
         "enabled": True,
@@ -283,12 +337,18 @@ def save_json(path: str, data: Any) -> None:
 
 
 def load_compact_config() -> dict[str, Any]:
-    cfg = load_json(COMPACT_CONFIG_FILE, {})
-    return cfg if isinstance(cfg, dict) else {}
+    cfg = load_json(COMPACT_CONFIG_FILE, None)
+    if isinstance(cfg, dict):
+        return cfg
+    return {**DEFAULT_COMPACT_APPEARANCE, "bg": DEFAULT_COMPACT_APPEARANCE["bg"].copy()}
 
 
 def save_compact_config_file(cfg: dict[str, Any]) -> None:
     save_json(COMPACT_CONFIG_FILE, cfg)
+
+
+def watch_surge_now() -> dt.datetime:
+    return dt.datetime.now(WATCH_SURGE_CLOCK)
 
 
 def normalize_compact_display_limit(value: Any) -> int:
@@ -332,58 +392,19 @@ def pct(value: float) -> str:
     return f"{value:+.2f}%"
 
 
-def normalize_code(raw: str) -> str | None:
-    s = (raw or "").strip().lower()
-    s = re.sub(r"\s+", "", s)
-    if not s:
-        return None
-    if re.fullmatch(r"hk\d{5}", s):
-        return s
-    if re.fullmatch(r"\d{5}", s):
-        return "hk" + s
-    if re.fullmatch(r"(sh|sz|bj)\d{6}", s):
-        return s
-    if re.fullmatch(r"\d{6}", s):
-        if s.startswith(("6", "90", "5")):
-            return "sh" + s
-        if s.startswith(("0", "1", "2", "3")):
-            return "sz" + s
-        if s.startswith(("4", "8")):
-            return "bj" + s
-    return None
 
 
-def parse_order_quantity(value: Any) -> int:
-    try:
-        numeric = float(value)
-        if isinstance(value, bool) or not math.isfinite(numeric) or numeric <= 0 or numeric != int(numeric):
-            raise ValueError
-        return int(numeric)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("委托数量必须是明确的正整数股数") from None
 
 
-def normalize_order_side(raw: Any) -> str:
-    s = str(raw or "").strip().lower()
-    if s in ("buy", "b"):
-        return "BUY"
-    if s in ("sell", "s"):
-        return "SELL"
-    return ""
 
 
-def market_name(code: str) -> str:
-    if code.startswith("hk"):
-        return "港股"
-    if code.startswith("sh688"):
-        return "科创板"
-    if code.startswith("bj"):
-        return "北交所"
-    return "A 股"
 
 
-def market_key(code: str) -> str:
-    return "hk" if code.startswith("hk") else "cn"
+
+
+
+
+
 
 
 def trading_time_error(code: str, when: dt.datetime | None = None) -> str | None:
@@ -418,87 +439,28 @@ def trading_time_error(code: str, when: dt.datetime | None = None) -> str | None
     return f"当前不在{market_name(code)}交易时间内，不能模拟买卖。{label}。"
 
 
-def default_board_lot(code: str) -> int:
-    if code.startswith("hk"):
-        return DEFAULT_HK_BOARD_LOTS.get(code, 100)
-    return 100
 
 
-def is_tradable_security(code: str) -> bool:
-    """The supported mainland benchmark indices are quotes, not securities."""
-    norm = normalize_code(code)
-    return bool(norm and not norm.startswith(("sh000", "sz399")))
 
 
-def buy_quantity_rule(code: str, board_lot: int) -> tuple[int, int, str]:
-    if code.startswith("sh688"):
-        return 200, 1, "科创板最低 200 股，之后按 1 股递增"
-    if code.startswith("hk"):
-        return board_lot, board_lot, f"港股按每手 {board_lot} 股买入"
-    return board_lot, board_lot, f"{market_name(code)}按每手 {board_lot} 股买入"
 
 
-def sell_quantity_rule(code: str, board_lot: int, available_qty: int) -> tuple[int, int, str]:
-    if code.startswith("sh688") and 0 < available_qty < 200:
-        return available_qty, available_qty, f"科创板可卖余额不足 200 股，应一次性卖出剩余 {available_qty} 股"
-    return buy_quantity_rule(code, board_lot)
 
 
-@dataclass
-class Quote:
-    code: str
-    name: str
-    price: float
-    change: float
-    change_pct: float
-    time_label: str
-    source: str
-    currency: str
-    asof_date: str = ""
 
 
-@dataclass
-class MoneyFlow:
-    code: str
-    name: str
-    date: str
-    main_net: float
-    super_large_net: float
-    large_net: float
-    medium_net: float
-    small_net: float
-    main_pct: float
-    close: float
-    change_pct: float
-    source: str
 
 
-@dataclass
-class DailyKLine:
-    code: str
-    date: str
-    open: float
-    close: float
-    high: float
-    low: float
-    volume: float
-    amount: float
-    amplitude: float
-    change_pct: float
-    change: float
-    turnover: float
-    source: str
 
 
-@dataclass
-class IntradayPoint:
-    code: str
-    time: str
-    price: float
-    volume: float
-    amount: float
-    avg_price: float
-    source: str
+
+
+
+
+
+
+
+
 
 
 def load_cached_daily_klines() -> dict[str, list[DailyKLine]]:
@@ -554,14 +516,7 @@ def load_cached_daily_klines() -> dict[str, list[DailyKLine]]:
     return cached
 
 
-def eastmoney_secid(code: str) -> str | None:
-    norm = normalize_code(code)
-    if not norm:
-        return None
-    if norm.startswith("hk"):
-        return "116." + norm[2:].zfill(5)
-    market = "1" if norm.startswith("sh") else "0"
-    return market + "." + norm[-6:]
+
 
 
 def compact_amount(value: float) -> str:
@@ -574,334 +529,7 @@ def compact_amount(value: float) -> str:
     return f"{sign}{amount:.0f}"
 
 
-class QuoteService:
-    def __init__(self) -> None:
-        self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "Mozilla/5.0"})
 
-    def fetch(self, codes: list[str]) -> dict[str, Quote]:
-        requested = []
-        for code in codes:
-            norm = normalize_code(code)
-            if norm and norm not in requested:
-                requested.append(norm)
-        if not requested:
-            return {}
-
-        quotes: dict[str, Quote] = {}
-        self._fetch_hk_eastmoney([c for c in requested if c.startswith("hk")], quotes)
-        missing = [c for c in requested if c not in quotes]
-        self._fetch_sina(missing, quotes)
-        return quotes
-
-    def fetch_money_flows(self, codes: list[str]) -> dict[str, MoneyFlow]:
-        flows: dict[str, MoneyFlow] = {}
-        requested: list[str] = []
-        for code in codes:
-            norm = normalize_code(code)
-            if norm and not norm.startswith("hk") and norm not in requested:
-                requested.append(norm)
-        for code in requested:
-            flow = self._fetch_money_flow(code)
-            if flow:
-                flows[code] = flow
-        return flows
-
-    def fetch_daily_klines(self, codes: list[str], limit: int = 1000000) -> dict[str, list[DailyKLine]]:
-        out: dict[str, list[DailyKLine]] = {}
-        requested: list[str] = []
-        for code in codes:
-            norm = normalize_code(code)
-            if norm and norm not in requested:
-                requested.append(norm)
-        for code in requested:
-            rows = self._fetch_daily_kline(code, limit=limit)
-            if rows:
-                out[code] = rows
-        return out
-
-    def fetch_intraday_points(self, codes: list[str]) -> dict[str, list[IntradayPoint]]:
-        out: dict[str, list[IntradayPoint]] = {}
-        requested: list[str] = []
-        for code in codes:
-            norm = normalize_code(code)
-            if norm and norm not in requested:
-                requested.append(norm)
-        for code in requested:
-            rows = self._fetch_intraday_points(code)
-            if rows:
-                out[code] = rows
-        return out
-
-    def _fetch_intraday_points(self, code: str) -> list[IntradayPoint]:
-        secid = eastmoney_secid(code)
-        norm = normalize_code(code) or code
-        if not secid:
-            return []
-        try:
-            resp = self.session.get(
-                "https://push2his.eastmoney.com/api/qt/stock/trends2/get",
-                params={
-                    "secid": secid,
-                    "ndays": "1",
-                    "iscr": "0",
-                    "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-                    "ut": "fa5fd1943c7b386f172d6893dbfba10b",
-                },
-                timeout=5,
-            )
-            payload = resp.json()
-            data = (payload or {}).get("data") or {}
-            trends = data.get("trends") or []
-            rows: list[IntradayPoint] = []
-            for raw in trends:
-                parts = str(raw).split(",")
-                if len(parts) < 2:
-                    continue
-                numeric = [self._to_float(part) for part in parts[1:]]
-                if len(numeric) >= 7:
-                    price = numeric[1]
-                    volume = numeric[4]
-                    amount = numeric[5]
-                    avg_price = numeric[6]
-                else:
-                    price = numeric[0] if numeric else 0.0
-                    avg_price = numeric[1] if len(numeric) >= 2 else 0.0
-                    volume = numeric[2] if len(numeric) >= 3 else 0.0
-                    amount = numeric[3] if len(numeric) >= 4 else 0.0
-                if price <= 0:
-                    continue
-                if avg_price <= 0:
-                    avg_price = price
-                rows.append(
-                    IntradayPoint(
-                        code=norm,
-                        time=parts[0],
-                        price=price,
-                        volume=volume,
-                        amount=amount,
-                        avg_price=avg_price,
-                        source="东方财富分时",
-                    )
-                )
-            return rows
-        except Exception:
-            return []
-
-    def _fetch_daily_kline(self, code: str, limit: int = 1000000) -> list[DailyKLine]:
-        secid = eastmoney_secid(code)
-        norm = normalize_code(code) or code
-        if not secid:
-            return []
-        try:
-            resp = self.session.get(
-                "https://push2his.eastmoney.com/api/qt/stock/kline/get",
-                params={
-                    "secid": secid,
-                    "klt": "101",
-                    "fqt": "1",
-                    "lmt": str(limit),
-                    "end": "20500101",
-                    "fields1": "f1,f2,f3,f4,f5,f6",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-                    "ut": "fa5fd1943c7b386f172d6893dbfba10b",
-                },
-                timeout=8,
-            )
-            payload = resp.json()
-            data = (payload or {}).get("data") or {}
-            klines = data.get("klines") or []
-            rows: list[DailyKLine] = []
-            truncated = False
-            for raw in klines:
-                parts = str(raw).split(",")
-                if len(parts) < 11:
-                    rows.clear()
-                    truncated = True
-                    continue
-                op, close, high, low = [self._to_float(parts[index]) for index in (1, 2, 3, 4)]
-                if (not all(math.isfinite(value) and value > 0 for value in (op, close, high, low))
-                        or not low <= min(op, close) <= max(op, close) <= high):
-                    # Invalid adjusted prices must break the history. Keeping
-                    # the bars on both sides would invent continuous structure.
-                    rows.clear()
-                    truncated = True
-                    continue
-                rows.append(
-                    DailyKLine(
-                        code=norm,
-                        date=parts[0],
-                        open=op,
-                        close=close,
-                        high=high,
-                        low=low,
-                        volume=self._to_float(parts[5]),
-                        amount=self._to_float(parts[6]),
-                        amplitude=self._to_float(parts[7]),
-                        change_pct=self._to_float(parts[8]),
-                        change=self._to_float(parts[9]),
-                        turnover=self._to_float(parts[10]),
-                        source="东方财富日K（无效前复权/缺损K线前史已截断）" if truncated else "东方财富日K",
-                    )
-                )
-            return rows
-        except Exception:
-            return []
-
-    def _fetch_money_flow(self, code: str) -> MoneyFlow | None:
-        secid = eastmoney_secid(code)
-        norm = normalize_code(code) or ""
-        if not secid or norm.startswith("hk"):
-            return None
-        try:
-            resp = self.session.get(
-                "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-                params={
-                    "secid": secid,
-                    "klt": "101",
-                    "lmt": "1",
-                    "fields1": "f1,f2,f3,f7",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63",
-                    "ut": "b2884a393a59ad64002292a3e90d46a5",
-                },
-                timeout=4,
-            )
-            payload = resp.json()
-            data = (payload or {}).get("data") or {}
-            klines = data.get("klines") or []
-            if not klines:
-                return None
-            parts = str(klines[-1]).split(",")
-            if len(parts) < 13:
-                return None
-            return MoneyFlow(
-                code=normalize_code(code) or code,
-                name=str(data.get("name") or code),
-                date=parts[0],
-                main_net=self._to_float(parts[1]),
-                super_large_net=self._to_float(parts[2]),
-                large_net=self._to_float(parts[3]),
-                medium_net=self._to_float(parts[4]),
-                small_net=self._to_float(parts[5]),
-                main_pct=self._to_float(parts[6]),
-                close=self._to_float(parts[11]),
-                change_pct=self._to_float(parts[12]),
-                source="东方财富资金流",
-            )
-        except Exception:
-            return None
-
-    def _fetch_hk_eastmoney(self, hk_codes: list[str], out: dict[str, Quote]) -> None:
-        if not hk_codes:
-            return
-        try:
-            secids = ",".join("116." + c[2:] for c in hk_codes)
-            fields = "f12,f14,f2,f3,f4,f124"
-            resp = self.session.get(
-                "https://push2.eastmoney.com/api/qt/ulist.np/get",
-                params={"fltt": "2", "secids": secids, "fields": fields},
-                timeout=4,
-            )
-            payload = resp.json()
-            for item in (((payload or {}).get("data") or {}).get("diff") or []):
-                code = "hk" + str(item.get("f12", "")).zfill(5)
-                price = self._to_float(item.get("f2"))
-                if price <= 0:
-                    continue
-                ts = int(item.get("f124") or 0)
-                timestamp = dt.datetime.fromtimestamp(ts, tz=dt.timezone(dt.timedelta(hours=8))) if ts > 0 else None
-                time_label = timestamp.strftime("%H:%M:%S") if timestamp else "-"
-                out[code] = Quote(
-                    code=code,
-                    name=str(item.get("f14") or code),
-                    price=price,
-                    change=self._to_float(item.get("f4")),
-                    change_pct=self._to_float(item.get("f3")),
-                    time_label=time_label,
-                    source="东方财富",
-                    currency="HKD",
-                    asof_date=timestamp.date().isoformat() if timestamp else "",
-                )
-        except Exception:
-            return
-
-    def _fetch_sina(self, codes: list[str], out: dict[str, Quote]) -> None:
-        if not codes:
-            return
-        labels = ",".join("rt_" + c if c.startswith("hk") else c for c in codes)
-        try:
-            resp = self.session.get(
-                "https://hq.sinajs.cn/list=" + labels,
-                headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"},
-                timeout=4,
-            )
-            for line in self._decode_sina_response(resp.content).splitlines():
-                if '="' not in line:
-                    continue
-                code = line.split('="', 1)[0].split("_")[-1]
-                if code.startswith("rt_"):
-                    code = code[3:]
-                parts = line.split('="', 1)[1].rstrip('";').split(",")
-                if code.startswith("hk"):
-                    quote = self._parse_sina_hk(code, parts)
-                else:
-                    quote = self._parse_sina_cn(code, parts)
-                if quote and quote.price > 0:
-                    out[quote.code] = quote
-        except Exception:
-            return
-
-    def _parse_sina_hk(self, code: str, parts: list[str]) -> Quote | None:
-        if len(parts) < 19:
-            return None
-        name = parts[1] or parts[0] or code
-        price = self._to_float(parts[6]) or self._to_float(parts[3])
-        prev = self._to_float(parts[3])
-        change = self._to_float(parts[7])
-        change_pct = self._to_float(parts[8])
-        if change == 0 and price and prev:
-            change = price - prev
-        if change_pct == 0 and price and prev:
-            change_pct = (price / prev - 1) * 100
-        return Quote(code, name, price, change, change_pct, parts[18] or "-", "新浪HK", "HKD",
-                     self._normalize_quote_date(parts[17]))
-
-    def _parse_sina_cn(self, code: str, parts: list[str]) -> Quote | None:
-        if len(parts) < 32:
-            return None
-        name = parts[0] or code
-        price = self._to_float(parts[3]) or self._to_float(parts[2])
-        prev = self._to_float(parts[2])
-        change = price - prev if price and prev else 0.0
-        change_pct = (price / prev - 1) * 100 if price and prev else 0.0
-        return Quote(code, name, price, change, change_pct, parts[31] or "-", "新浪", "CNY",
-                     self._normalize_quote_date(parts[30]))
-
-    @staticmethod
-    def _decode_sina_response(content: bytes) -> str:
-        # Endpoints/proxies can return UTF-8 despite older GBK assumptions.
-        # Strict decoding avoids silently accepting corrupted stock names.
-        try:
-            return content.decode("utf-8-sig", errors="strict")
-        except UnicodeDecodeError:
-            return content.decode("gb18030", errors="strict")
-
-    @staticmethod
-    def _normalize_quote_date(value: Any) -> str:
-        try:
-            return dt.datetime.strptime(str(value).strip().replace("/", "-"), "%Y-%m-%d").date().isoformat()
-        except (ValueError, TypeError):
-            return ""
-
-    @staticmethod
-    def _to_float(value: Any) -> float:
-        try:
-            if value in (None, "", "-"):
-                return 0.0
-            return float(value)
-        except Exception:
-            return 0.0
 
 
 class EquityCurveWidget(QWidget):
@@ -967,7 +595,11 @@ class EquityCurveWidget(QWidget):
         painter.drawText(rect.adjusted(10, 4, -10, 0), Qt.AlignTop | Qt.AlignRight, f"累计收益 {money(latest[2])}")
 
 
-class PortfolioStore:
+class PortfolioStore(PortfolioLedger):
+    @property
+    def runtime(self):
+        return sys.modules[__name__]
+
     def __init__(self) -> None:
         self.data = self._default()
         self.load()
@@ -1009,7 +641,52 @@ class PortfolioStore:
 
     def load(self) -> None:
         defaults = self._default()
-        self.data = load_json(CONFIG_FILE, defaults)
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8-sig") as handle:
+                    self.data = json.load(handle)
+                if not isinstance(self.data, dict):
+                    raise ValueError("账户文件必须是对象")
+                for key in ("cash", "initial_cash"):
+                    value = self.data.get(key)
+                    if isinstance(value, bool) or value is None or not math.isfinite(float(value)) or float(value) < 0:
+                        raise ValueError(f"{key} 资金字段无效")
+                for key in ("lots", "trades"):
+                    if not isinstance(self.data.get(key), list) or any(not isinstance(row, dict) for row in self.data[key]):
+                        raise ValueError(f"{key} 账本字段缺失或无效")
+                for lot in self.data["lots"]:
+                    if not normalize_code(str(lot.get("code") or "")) or isinstance(lot.get("qty"), bool) or int(lot.get("qty", -1)) < 0 or float(lot["qty"]) != int(lot["qty"]):
+                        raise ValueError("持仓批次代码或数量无效")
+                    for key in ("buy_price", "breakeven_price"):
+                        if key in lot and not math.isfinite(float(lot[key])):
+                            raise ValueError("持仓成本字段无效")
+                if not isinstance(self.data.get("pending_orders", []), list):
+                    raise ValueError("委托账本字段无效")
+                for order in self.data.get("pending_orders", []):
+                    if not isinstance(order, dict):
+                        raise ValueError("委托记录必须是对象")
+                    if order.get("status") == "ACTIVE":
+                        if not order.get("id") or not normalize_code(str(order.get("code") or "")) or str(order.get("action") or "") not in ("BUY", "SELL"):
+                            raise ValueError("活动委托缺少代码、方向或编号")
+                        parse_order_quantity(order.get("qty"))
+                        price = float(order.get("limit_price", 0))
+                        if not math.isfinite(price) or price <= 0:
+                            raise ValueError("活动委托价格无效")
+            except (ValueError, OSError, TypeError, OverflowError) as exc:
+                raise ValueError(f"账户文件无法读取，已停止启动并保留原文件：{CONFIG_FILE}；{exc}") from exc
+            # Create a recoverable copy once, before a 4.X save. Never migrate
+            # just an aggregate position: original lots and idempotency remain.
+            if str(self.data.get("version") or "3").split(".")[0] != "4":
+                backup = Path(CONFIG_FILE).parent / "backups" / "pre-v4" / "portfolio.json"
+                digest = hashlib.sha256(Path(CONFIG_FILE).read_bytes()).hexdigest()[:16]
+                backup_revision = backup.with_name(f"portfolio-{digest}.json")
+                if not backup.exists():
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(CONFIG_FILE, backup)
+                if not backup_revision.exists():
+                    shutil.copy2(CONFIG_FILE, backup_revision)
+        else:
+            self.data = defaults
         for key, value in defaults.items():
             if isinstance(value, dict):
                 current = self.data.setdefault(key, {})
@@ -1025,640 +702,10 @@ class PortfolioStore:
     def save(self) -> None:
         self.data["version"] = APP_VERSION
         save_json(CONFIG_FILE, self.data)
+        callback = getattr(self, "on_saved", None)
+        if callback is not None:
+            callback(self.data)
 
-    @property
-    def refresh_seconds(self) -> int:
-        try:
-            seconds = int(self.data.get("refresh_seconds") or 3)
-        except Exception:
-            seconds = 3
-        if seconds not in REFRESH_INTERVAL_OPTIONS:
-            seconds = 3
-        return seconds
-
-    def set_refresh_seconds(self, seconds: int) -> None:
-        if seconds not in REFRESH_INTERVAL_OPTIONS:
-            seconds = 3
-        self.data["refresh_seconds"] = seconds
-        self.save()
-
-    def risk_config(self) -> dict[str, Any]:
-        # The user retained exactly this fixed order-count limit. Old settings
-        # must not resurrect removed price, loss, time or exposure restrictions.
-        cfg = {"max_pending_per_code": MAX_PENDING_PER_CODE}
-        self.data["risk"] = cfg
-        return cfg
-
-    def set_risk_config(self, cfg: dict[str, Any]) -> None:
-        self.risk_config()
-        self.save()
-
-    def strategy_config(self) -> dict[str, Any]:
-        defaults = self._default()["strategy_settings"]
-        cfg = self.data.setdefault("strategy_settings", {})
-        if not isinstance(cfg, dict):
-            cfg = defaults.copy()
-            self.data["strategy_settings"] = cfg
-        raw_ids = cfg.get("enabled_ids")
-        if not isinstance(raw_ids, list):
-            raw_ids = defaults["enabled_ids"].copy()
-        normalized: list[str] = []
-        for item in raw_ids:
-            strategy_id = str(item or "")
-            if strategy_id in STRATEGY_LIBRARY_BY_ID and strategy_id not in normalized:
-                normalized.append(strategy_id)
-        cfg["enabled_ids"] = normalized
-        # User-requested migration: unrelated legacy strategies start unchecked.
-        if cfg.get("local_structure_version") != 2:
-            cfg["local_structure_version"] = 2
-            cfg["enabled_ids"] = ["chan_daily"]
-            cfg["active_pack"] = "chan_daily"
-            cfg.setdefault("local_mode", "first_second_third")
-            cfg.setdefault("local_auto_submit", False)
-        cfg.setdefault("local_mode", "first_second_third")
-        cfg.setdefault("active_pack", defaults["active_pack"])
-        return cfg
-
-    def enabled_strategy_ids(self) -> list[str]:
-        return list(self.strategy_config().get("enabled_ids") or [])
-
-    def is_strategy_enabled(self, strategy_id: str) -> bool:
-        return strategy_id in set(self.enabled_strategy_ids())
-
-    def set_strategy_enabled(self, strategy_id: str, enabled: bool) -> None:
-        if strategy_id not in STRATEGY_LIBRARY_BY_ID:
-            return
-        ids = self.enabled_strategy_ids()
-        if enabled and strategy_id not in ids:
-            ids.append(strategy_id)
-        if not enabled:
-            ids = [item for item in ids if item != strategy_id]
-        cfg = self.strategy_config()
-        cfg["enabled_ids"] = ids
-        self.save()
-
-    def set_enabled_strategies(self, strategy_ids: list[str]) -> None:
-        normalized: list[str] = []
-        for strategy_id in strategy_ids:
-            if strategy_id in STRATEGY_LIBRARY_BY_ID and strategy_id not in normalized:
-                normalized.append(strategy_id)
-        cfg = self.strategy_config()
-        cfg["enabled_ids"] = normalized
-        self.save()
-
-    def reset_strategy_config(self) -> None:
-        self.data["strategy_settings"] = self._default()["strategy_settings"]
-        self.save()
-
-    def append_ai_log(self, entry: dict[str, Any], limit: int = 500) -> None:
-        logs = self.data.setdefault("ai_logs", [])
-        if not isinstance(logs, list):
-            logs = []
-            self.data["ai_logs"] = logs
-        item = {
-            "id": now_str() + f"-{len(logs):04d}",
-            "time": now_str(),
-            **entry,
-        }
-        logs.append(item)
-        self.data["ai_logs"] = logs[-limit:]
-        self.save()
-
-    def clear_ai_logs(self) -> None:
-        self.data["ai_logs"] = []
-        self.save()
-
-    def append_agent_report(self, report: dict[str, Any], limit: int = 200) -> None:
-        reports = self.data.setdefault("agent_reports", [])
-        if not isinstance(reports, list):
-            reports = []
-            self.data["agent_reports"] = reports
-        reports.append(report)
-        self.data["agent_reports"] = reports[-limit:]
-        self.save()
-
-    def latest_agent_report(self) -> dict[str, Any] | None:
-        reports = self.data.get("agent_reports") or []
-        if not isinstance(reports, list) or not reports:
-            return None
-        latest = reports[-1]
-        return latest if isinstance(latest, dict) else None
-
-    def append_agent_chat(self, role: str, content: str, limit: int = 200) -> None:
-        chat = self.data.setdefault("agent_chat", [])
-        if not isinstance(chat, list):
-            chat = []
-            self.data["agent_chat"] = chat
-        chat.append({"time": now_str(), "role": role, "content": content})
-        self.data["agent_chat"] = chat[-limit:]
-        self.save()
-
-    def clear_agent_chat(self) -> None:
-        self.data["agent_chat"] = []
-        self.save()
-
-    def ai_pipeline_config(self) -> dict[str, Any]:
-        defaults = self._default()["ai_pipeline"]
-        cfg = self.data.setdefault("ai_pipeline", {})
-        if not isinstance(cfg, dict):
-            cfg = defaults.copy()
-            self.data["ai_pipeline"] = cfg
-        try:
-            cfg["max_retries"] = max(0, min(5, int(cfg.get("max_retries", defaults["max_retries"]))))
-        except Exception:
-            cfg["max_retries"] = defaults["max_retries"]
-        agents = cfg.get("agents")
-        if not isinstance(agents, list) or not agents:
-            cfg["agents"] = [agent.copy() for agent in DEFAULT_AI_PIPELINE]
-        else:
-            normalized = []
-            for agent in agents:
-                if not isinstance(agent, dict):
-                    continue
-                normalized.append(
-                    {
-                        "enabled": bool(agent.get("enabled", True)),
-                        "role": str(agent.get("role") or "AI 代理"),
-                        "inputs": str(agent.get("inputs") or agent.get("input") or ""),
-                        "outputs": str(agent.get("outputs") or agent.get("output") or ""),
-                    }
-                )
-            seen_roles = {str(agent.get("role") or "") for agent in normalized}
-            for agent in DEFAULT_AI_PIPELINE:
-                role = str(agent.get("role") or "")
-                if role and role not in seen_roles:
-                    normalized.append(agent.copy())
-                    seen_roles.add(role)
-            cfg["agents"] = normalized or [agent.copy() for agent in DEFAULT_AI_PIPELINE]
-        return cfg
-
-    def set_ai_pipeline_config(self, cfg: dict[str, Any]) -> None:
-        self.data["ai_pipeline"] = cfg
-        self.ai_pipeline_config()
-        self.save()
-
-    def reset_ai_pipeline_config(self) -> None:
-        self.data["ai_pipeline"] = self._default()["ai_pipeline"]
-        self.save()
-
-    @property
-    def cash(self) -> float:
-        return float(self.data.get("cash", 0.0))
-
-    def set_cash(self, value: float) -> None:
-        self.data["cash"] = round(float(value), 2)
-
-    @property
-    def watchlist(self) -> list[str]:
-        return list(self.data.get("watchlist") or [])
-
-    def add_watch(self, code: str) -> bool:
-        norm = normalize_code(code)
-        if not norm:
-            return False
-        items = self.watchlist
-        if norm not in items:
-            items.append(norm)
-            self.data["watchlist"] = items
-            self.save()
-        return True
-
-    def remove_watch(self, code: str) -> None:
-        self.data["watchlist"] = [c for c in self.watchlist if c != code]
-        self.save()
-
-    def move_watch(self, code: str, delta: int) -> int | None:
-        norm = normalize_code(code)
-        if not norm:
-            return None
-        items = self.watchlist
-        if norm not in items:
-            return None
-        old_index = items.index(norm)
-        new_index = max(0, min(len(items) - 1, old_index + int(delta)))
-        if new_index == old_index:
-            return old_index
-        item = items.pop(old_index)
-        items.insert(new_index, item)
-        self.data["watchlist"] = items
-        self.save()
-        return new_index
-
-    def board_lot(self, code: str) -> int:
-        if not code.startswith("hk"):
-            return 100
-        lots = self.data.setdefault("board_lots", {})
-        try:
-            value = int(lots.get(code) or 0)
-        except Exception:
-            value = 0
-        if value <= 0:
-            value = default_board_lot(code)
-            lots[code] = value
-            self.save()
-        return value
-
-    def order_rule(self, code: str) -> tuple[int, int, str]:
-        return buy_quantity_rule(code, self.board_lot(code))
-
-    def validate_buy_quantity(self, code: str, qty: int) -> None:
-        if not is_tradable_security(code):
-            raise ValueError(f"{code} 为指数或无效代码，仅供观察，不能模拟交易")
-        min_qty, step, label = self.order_rule(code)
-        if qty < min_qty:
-            raise ValueError(f"{label}；当前数量低于最低买入数量 {min_qty} 股")
-        if step > 1 and qty % step != 0:
-            raise ValueError(f"{label}；当前数量必须是 {step} 的整数倍")
-
-    def validate_trade_quantity(self, code: str, qty: int) -> None:
-        min_qty, step, label = self.order_rule(code)
-        if qty < min_qty:
-            raise ValueError(f"{label}；当前数量低于最低交易数量 {min_qty} 股")
-        if step > 1 and qty % step != 0:
-            raise ValueError(f"{label}；当前数量必须是 {step} 的整数倍")
-
-    def validate_sell_quantity(self, code: str, qty: int, available_qty: int) -> None:
-        if not is_tradable_security(code):
-            raise ValueError(f"{code} 为指数或无效代码，仅供观察，不能模拟交易")
-        min_qty, step, label = sell_quantity_rule(code, self.board_lot(code), int(available_qty))
-        if qty < min_qty:
-            raise ValueError(f"{label}；当前卖出数量低于最低卖出数量 {min_qty} 股")
-        if step > 1 and qty % step != 0:
-            raise ValueError(f"{label}；当前卖出数量必须是 {step} 的整数倍")
-        if int(available_qty) < 200 and code.startswith("sh688") and qty != int(available_qty):
-            raise ValueError(f"{label}；不足 200 股余额不能拆分卖出")
-
-    def reserved_cash(self) -> float:
-        total = 0.0
-        for order in self.active_pending_orders():
-            if str(order.get("action") or "").upper() != "BUY":
-                continue
-            total += float(order.get("limit_price") or 0) * int(order.get("qty") or 0)
-        return round(total, 2)
-
-    def available_cash(self) -> float:
-        return max(0.0, round(self.cash - self.reserved_cash(), 2))
-
-    def reserved_sell_qty(self, code: str) -> int:
-        total = 0
-        for order in self.active_pending_orders():
-            if str(order.get("action") or "").upper() != "SELL":
-                continue
-            if str(order.get("code") or "") == code:
-                total += int(order.get("qty") or 0)
-        return total
-
-    def available_sell_qty(self, code: str, *, local_only: bool = False) -> int:
-        pos = self.positions().get(code) or {}
-        available = max(0, int(pos.get("available") or 0) - self.reserved_sell_qty(code))
-        if local_only:
-            local_qty = sum(int(lot.get("qty") or 0) for lot in self.data.get("lots", [])
-                            if lot.get("code") == code and lot.get("local_signal_id")
-                            and (code.startswith("hk") or str(lot.get("buy_date", today_str())) < today_str()))
-            local_reserved = sum(int(order.get("qty") or 0) for order in self.active_pending_orders()
-                                 if order.get("code") == code and order.get("action") == "SELL"
-                                 and order.get("local_signal_id"))
-            available = min(available, max(0, local_qty - local_reserved))
-        return available
-
-    def reset(self, initial_cash: float) -> None:
-        self.data["cash"] = round(float(initial_cash), 2)
-        self.data["initial_cash"] = round(float(initial_cash), 2)
-        self.data["lots"] = []
-        self.data["trades"] = []
-        self.data["pending_orders"] = []
-        self.data["position_history"] = []
-        self.data["account_history"] = []
-        self.save()
-
-    def add_pending_order(self, action: str, quote: Quote, qty: int, limit_price: float, operator: str, reason: str = "", *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-        action_name = action.upper()
-        qty = parse_order_quantity(qty)
-        limit_price = float(limit_price)
-        active_count = sum(str(order.get("code") or "") == quote.code for order in self.active_pending_orders())
-        if active_count >= MAX_PENDING_PER_CODE:
-            raise ValueError(f"{quote.code} 已有 {active_count} 条活动委托，同代码最多 {MAX_PENDING_PER_CODE} 条")
-        if action_name not in ("BUY", "SELL") or qty <= 0 or not math.isfinite(limit_price) or limit_price <= 0:
-            raise ValueError("委托方向、数量或限价无效")
-        if action_name == "BUY":
-            self.validate_buy_quantity(quote.code, qty)
-            required = round(limit_price * qty, 2)
-            available = self.available_cash()
-            if required > available + 1e-6:
-                raise ValueError(f"可用资金不足；该买入委托需冻结 {money(required, quote.currency)}，当前剩余可用资金 {money(available)}")
-        elif action_name == "SELL":
-            available_qty = self.available_sell_qty(quote.code, local_only=bool(metadata and metadata.get("local_signal_id")))
-            self.validate_sell_quantity(quote.code, qty, available_qty)
-            if qty > available_qty:
-                raise ValueError(f"可卖数量不足；当前剩余可卖 {available_qty} 股")
-        order = {
-            "id": now_str() + f"-{len(self.data.get('pending_orders') or []):04d}",
-            "created_at": now_str(),
-            "operator": operator,
-            "action": action_name,
-            "code": quote.code,
-            "name": quote.name,
-            "qty": qty,
-            "limit_price": round(limit_price, 4),
-            "last_price": round(float(quote.price), 4),
-            "currency": quote.currency,
-            "status": "ACTIVE",
-            "reason": reason,
-        }
-        for key in ("local_signal_id", "local_auto_event_id", "structure_stop", "signal_date",
-                    "signal_confirmed_at", "local_model", "local_submission_kind"):
-            if metadata and key in metadata:
-                order[key] = metadata[key]
-        self.data.setdefault("pending_orders", []).append(order)
-        self.save()
-        return order
-
-    def active_pending_orders(self) -> list[dict[str, Any]]:
-        return [o for o in self.data.get("pending_orders") or [] if o.get("status") == "ACTIVE"]
-
-    def resolve_active_pending_order(self, order_id: str = "", code: str = "", action: str = "") -> tuple[dict[str, Any] | None, str | None]:
-        order_id = str(order_id or "").strip()
-        code = normalize_code(str(code or "")) or ""
-        action = str(action or "").strip().upper()
-        matches = self.active_pending_orders()
-        if order_id:
-            matches = [order for order in matches if str(order.get("id") or "") == order_id]
-        if code:
-            matches = [order for order in matches if str(order.get("code") or "") == code]
-        if action:
-            matches = [order for order in matches if str(order.get("action") or "").upper() == action]
-        if not matches:
-            return None, "No matching active pending order."
-        if len(matches) > 1:
-            return None, "Multiple active pending orders matched; please provide order_id."
-        return matches[0], None
-
-    def cancel_matching_pending_order(self, order_id: str = "", code: str = "", action: str = "", reason: str = "") -> dict[str, Any]:
-        order, error = self.resolve_active_pending_order(order_id, code, action)
-        if error or order is None:
-            raise ValueError(error or "No matching active pending order.")
-        order["status"] = "CANCELLED"
-        order["cancelled_at"] = now_str()
-        if reason:
-            order["cancel_reason"] = reason
-        self.save()
-        return order
-
-    def update_pending_order(
-        self,
-        order_id: str = "",
-        code: str = "",
-        action: str = "",
-        qty: int | None = None,
-        limit_price: float | None = None,
-        quote: Quote | None = None,
-        reason: str = "",
-    ) -> dict[str, Any]:
-        order, error = self.resolve_active_pending_order(order_id, code, action)
-        if error or order is None:
-            raise ValueError(error or "No matching active pending order.")
-        action_name = str(order.get("action") or "").upper()
-        target_code = str(order.get("code") or "")
-        new_qty = parse_order_quantity(qty if qty is not None else order.get("qty"))
-        new_limit_price = float(limit_price if limit_price is not None else float(order.get("limit_price") or 0))
-        if new_qty <= 0 or not math.isfinite(new_limit_price) or new_limit_price <= 0:
-            raise ValueError("Updated qty and limit_price must be greater than 0.")
-        if action_name == "BUY":
-            self.validate_buy_quantity(target_code, new_qty)
-            current_reserved = float(order.get("limit_price") or 0) * int(order.get("qty") or 0)
-            available = round(self.cash - self.reserved_cash() + current_reserved, 2)
-            required = round(new_limit_price * new_qty, 2)
-            if required > available + 1e-6:
-                raise ValueError(f"Available cash is not enough for updated buy order; required {required:.2f}, available {available:.2f}.")
-        elif action_name == "SELL":
-            current_reserved = int(order.get("qty") or 0)
-            available_qty = self.available_sell_qty(target_code, local_only=bool(order.get("local_signal_id"))) + current_reserved
-            self.validate_sell_quantity(target_code, new_qty, available_qty)
-            if new_qty > available_qty:
-                raise ValueError(f"Sell quantity is not enough for updated order; available {available_qty}.")
-        else:
-            raise ValueError("Unsupported pending order action.")
-        order["qty"] = new_qty
-        order["limit_price"] = round(new_limit_price, 4)
-        if quote:
-            order["last_price"] = round(float(quote.price), 4)
-            order["name"] = quote.name
-            order["currency"] = quote.currency
-        order["updated_at"] = now_str()
-        if reason:
-            order["update_reason"] = reason
-        self.save()
-        return order
-
-    def cancel_pending_order(self, order_id: str) -> bool:
-        for order in self.data.get("pending_orders") or []:
-            if order.get("id") == order_id and order.get("status") == "ACTIVE":
-                order["status"] = "CANCELLED"
-                order["cancelled_at"] = now_str()
-                self.save()
-                return True
-        return False
-
-    def buy(self, quote: Quote, qty: int, operator: str = "用户", reason: str = "", *, pending_order_id: str = "") -> dict[str, Any]:
-        qty = parse_order_quantity(qty)
-        self.validate_buy_quantity(quote.code, qty)
-        if not math.isfinite(quote.price) or quote.price <= 0:
-            raise ValueError("成交价格无效")
-        own_order = next((order for order in self.active_pending_orders()
-                          if pending_order_id and order.get("id") == pending_order_id
-                          and order.get("code") == quote.code and order.get("action") == "BUY"), None)
-        own_reserved = float(own_order["limit_price"]) * int(own_order["qty"]) if own_order else 0.0
-        cost = quote.price * qty
-        if cost > self.cash - self.reserved_cash() + own_reserved + 1e-6:
-            raise ValueError("可用资金不足")
-        self.set_cash(self.cash - cost)
-        self.data.setdefault("lots", []).append(
-            {
-                "code": quote.code,
-                "name": quote.name,
-                "qty": int(qty),
-                "buy_price": quote.price,
-                "actual_price": quote.price,
-                "breakeven_price": quote.price,
-                "buy_date": today_str(),
-                "buy_time": now_str(),
-                "currency": quote.currency,
-            }
-        )
-        trade = {
-            "time": now_str(),
-            "operator": operator,
-            "action": "BUY",
-            "code": quote.code,
-            "name": quote.name,
-            "qty": int(qty),
-            "price": quote.price,
-            "amount": cost,
-            "profit": 0.0,
-            "reason": reason,
-        }
-        self.data.setdefault("trades", []).append(trade)
-        if own_order:
-            lot = self.data["lots"][-1]
-            for key in ("local_signal_id", "structure_stop"):
-                if key in own_order:
-                    lot[key] = own_order[key]
-            own_order.update(status="FILLED", filled_at=now_str(), filled_price=round(quote.price, 4))
-            own_order.pop("wait_reason", None)
-        self.save()
-        return trade
-
-    def sell(self, quote: Quote, qty: int, operator: str = "用户", reason: str = "", *, local_only: bool = False, pending_order_id: str = "") -> dict[str, Any]:
-        qty = parse_order_quantity(qty)
-        if not math.isfinite(quote.price) or quote.price <= 0:
-            raise ValueError("成交价格无效")
-        eligible_lots = [
-            lot for lot in self.data.get("lots", [])
-            if lot.get("code") == quote.code
-            and int(lot.get("qty") or 0) > 0
-            and (not local_only or bool(lot.get("local_signal_id")))
-            and (quote.code.startswith("hk") or str(lot.get("buy_date", today_str())) < today_str())
-        ]
-        available_qty = sum(int(lot.get("qty") or 0) for lot in eligible_lots)
-        own_order = next((order for order in self.active_pending_orders()
-                          if pending_order_id and order.get("id") == pending_order_id
-                          and order.get("code") == quote.code and order.get("action") == "SELL"), None)
-        own_reserved = int(own_order["qty"]) if own_order else 0
-        available_qty = min(available_qty, self.available_sell_qty(quote.code) + own_reserved)
-        local_reserved = sum(int(order.get("qty") or 0) for order in self.active_pending_orders()
-                             if order.get("code") == quote.code and order.get("action") == "SELL"
-                             and order.get("local_signal_id") and order is not own_order)
-        if local_only:
-            available_qty = min(available_qty, sum(int(lot["qty"]) for lot in eligible_lots) - local_reserved)
-        self.validate_sell_quantity(quote.code, qty, available_qty)
-        if qty > available_qty:
-            raise ValueError("可卖数量不足；A 股同日买入按 T+1 规则不可卖出，港股支持当日卖出")
-        remaining = qty
-        proceeds = 0.0
-        profit = 0.0
-        allocations: list[tuple[dict[str, Any], int]] = []
-        local_budget = max(0, sum(int(lot["qty"]) for lot in eligible_lots if lot.get("local_signal_id")) - local_reserved)
-        for lot in eligible_lots:
-            if remaining <= 0:
-                break
-            available = int(lot.get("qty") or 0)
-            use_qty = min(available, remaining)
-            if lot.get("local_signal_id"):
-                use_qty = min(use_qty, local_budget)
-                local_budget -= use_qty
-            allocations.append((lot, available - use_qty))
-            remaining -= use_qty
-            proceeds += quote.price * use_qty
-            breakeven_price = float(lot.get("breakeven_price") or lot.get("buy_price") or 0)
-            profit += (quote.price - breakeven_price) * use_qty
-        if remaining:
-            raise ValueError("可卖数量不足，部分本地策略持仓已由其他卖单冻结")
-        # Complete validation/calculation before changing any lot or cash balance.
-        for lot, remaining_qty in allocations:
-            lot["qty"] = remaining_qty
-        self.data["lots"] = [lot for lot in self.data.get("lots", []) if int(lot.get("qty") or 0) > 0]
-        self.set_cash(self.cash + proceeds)
-        trade = {
-            "time": now_str(),
-            "operator": operator,
-            "action": "SELL",
-            "code": quote.code,
-            "name": quote.name,
-            "qty": int(qty),
-            "price": quote.price,
-            "amount": proceeds,
-            "profit": profit,
-            "reason": reason,
-        }
-        self.data.setdefault("trades", []).append(trade)
-        if own_order:
-            own_order.update(status="FILLED", filled_at=now_str(), filled_price=round(quote.price, 4))
-            own_order.pop("wait_reason", None)
-        self.save()
-        return trade
-
-    def positions(self) -> dict[str, dict[str, Any]]:
-        pos: dict[str, dict[str, Any]] = {}
-        realized_by_code: dict[str, float] = {}
-        for trade in self.data.get("trades") or []:
-            if trade.get("action") == "SELL":
-                code = str(trade.get("code") or "")
-                realized_by_code[code] = realized_by_code.get(code, 0.0) + float(trade.get("profit") or 0)
-        for lot in self.data.get("lots", []):
-            code = lot.get("code")
-            qty = int(lot.get("qty") or 0)
-            if not code or qty <= 0:
-                continue
-            item = pos.setdefault(
-                code,
-                {
-                    "code": code,
-                    "name": lot.get("name") or code,
-                    "qty": 0,
-                    "available": 0,
-                    "cost_amount": 0.0,
-                    "actual_cost_amount": 0.0,
-                    "actual_cost_complete": True,
-                    "currency": lot.get("currency") or "CNY",
-                },
-            )
-            item["qty"] += qty
-            breakeven_price = float(lot.get("breakeven_price") or lot.get("buy_price") or 0)
-            item["cost_amount"] += breakeven_price * qty
-            actual_price = lot.get("actual_price")
-            if actual_price in (None, ""):
-                item["actual_cost_complete"] = False
-            else:
-                item["actual_cost_amount"] += float(actual_price) * qty
-            if code.startswith("hk") or str(lot.get("buy_date", today_str())) < today_str():
-                item["available"] += qty
-        for item in pos.values():
-            qty = int(item["qty"])
-            base_cost_amount = float(item["cost_amount"])
-            realized = realized_by_code.get(str(item["code"]), 0.0)
-            breakeven_cost_amount = base_cost_amount - realized
-            item["base_cost_amount"] = base_cost_amount
-            item["realized_profit"] = realized
-            item["breakeven_cost_amount"] = breakeven_cost_amount
-            item["avg_cost"] = base_cost_amount / qty if qty else 0.0
-            item["breakeven_cost"] = breakeven_cost_amount / qty if qty else 0.0
-            item["cost_amount"] = breakeven_cost_amount
-            if item.get("actual_cost_complete"):
-                item["actual_avg_cost"] = item["actual_cost_amount"] / qty if qty else 0.0
-            else:
-                item["actual_avg_cost"] = None
-        return pos
-
-    def record_position_history(self, rows: list[dict[str, Any]]) -> None:
-        history = list(self.data.get("position_history") or [])
-        by_key = {(str(item.get("date")), str(item.get("code"))): item for item in history}
-        changed = False
-        for row in rows:
-            key = (str(row.get("date")), str(row.get("code")))
-            old = by_key.get(key)
-            if old != row:
-                by_key[key] = row
-                changed = True
-        if changed:
-            merged = sorted(by_key.values(), key=lambda x: (str(x.get("date")), str(x.get("code"))))
-            self.data["position_history"] = merged[-1000:]
-            self.save()
-
-    def record_account_history(self, row: dict[str, Any], limit: int = 1500) -> None:
-        history = self.data.get("account_history") or []
-        if not isinstance(history, list):
-            history = []
-        normalized = row.copy()
-        normalized["date"] = str(normalized.get("date") or today_str())
-        normalized["time"] = str(normalized.get("time") or now_str())[:16]
-        by_key = {(str(item.get("date")), str(item.get("time"))): item for item in history if isinstance(item, dict)}
-        key = (normalized["date"], normalized["time"])
-        if by_key.get(key) == normalized:
-            return
-        by_key[key] = normalized
-        merged = sorted(by_key.values(), key=lambda x: (str(x.get("date")), str(x.get("time"))))
-        self.data["account_history"] = merged[-limit:]
-        self.save()
 
 
 class InitialCapitalDialog(QDialog):
@@ -1948,9 +995,7 @@ class MainSettingsDialog(LegacyStockWidget.SettingsDialog):
         layout = QVBoxLayout(content)
         tab.setWidget(content)
 
-        intro = QLabel(
-            "这里控制本地策略库。勾选后的策略会写入 strategy_context，供用户查看，也供第一次接入的 AI 快速理解交易纪律。"
-        )
+        intro = QLabel("缠论与 CAN SLIM 可以单独勾选，也可以并行启用。勾选状态会同步到 AI 和 Codex 的策略上下文。")
         intro.setWordWrap(True)
         intro.setStyleSheet("color: #555;")
         layout.addWidget(intro)
@@ -1967,29 +1012,28 @@ class MainSettingsDialog(LegacyStockWidget.SettingsDialog):
 
         self.strategy_checkboxes: dict[str, QCheckBox] = {}
         enabled_ids = set(self.owner.store.enabled_strategy_ids())
-        for strategy in STRATEGY_LIBRARY:
-            box = QGroupBox(f"{strategy['name']} - {strategy['group']}")
+        for _, name, strategy_ids, _ in STRATEGY_FAMILIES:
+            box = QGroupBox(name)
             box_layout = QVBoxLayout(box)
-            check = QCheckBox("启用该策略")
-            check.setChecked(str(strategy["id"]) in enabled_ids)
-            box_layout.addWidget(check)
+            for strategy_id in strategy_ids:
+                strategy = STRATEGY_LIBRARY_BY_ID[strategy_id]
+                check = QCheckBox(strategy["name"])
+                check.setChecked(strategy_id in enabled_ids)
+                box_layout.addWidget(check)
 
-            detail = QLabel(
-                f"定义：{strategy['definition']}\n"
-                f"作用：{strategy['purpose']}\n"
-                f"输入：{strategy['inputs']}\n"
-                f"输出：{strategy['outputs']}\n"
-                f"AI 调用：{strategy['ai_usage']}\n"
-                f"硬规则：{'；'.join(strategy.get('hard_rules') or [])}"
-            )
-            detail.setWordWrap(True)
-            detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            detail.setStyleSheet("color: #444; line-height: 1.25;")
-            box_layout.addWidget(detail)
-
-            strategy_id = str(strategy["id"])
-            self.strategy_checkboxes[strategy_id] = check
-            check.toggled.connect(lambda checked, sid=strategy_id: self._on_strategy_toggled(sid, checked))
+                detail = QLabel(
+                    f"{strategy['definition']}\n"
+                    f"{strategy['purpose']}\n"
+                    f"数据和输出：{strategy['inputs']} {strategy['outputs']}\n"
+                    f"AI 使用方式：{strategy['ai_usage']}\n"
+                    f"规则要点：{'。'.join(strategy.get('hard_rules') or [])}"
+                )
+                detail.setWordWrap(True)
+                detail.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                detail.setStyleSheet("color: #444;")
+                box_layout.addWidget(detail)
+                self.strategy_checkboxes[strategy_id] = check
+                check.toggled.connect(lambda checked, sid=strategy_id: self._on_strategy_toggled(sid, checked))
             layout.addWidget(box)
 
         layout.addStretch(1)
@@ -2053,12 +1097,63 @@ class MainSettingsDialog(LegacyStockWidget.SettingsDialog):
 class LegacyCompactWindow(LegacyStockWidget.FloatLabel):
     def __init__(self, owner: "MainWindow", cfg: dict[str, Any]) -> None:
         self.owner = owner
+        cfg = {"surge_alerts_enabled": True, **cfg}
         super().__init__(cfg)
+        self._surge_poll_timer = QTimer(self)
+        self._surge_poll_timer.setInterval(3000)
+        self._surge_poll_timer.timeout.connect(self._request_surge_updates)
         try:
             self.hotkey_triggered.disconnect(self.toggle_win)
         except Exception:
             pass
         self.hotkey_triggered.connect(self.owner.toggle_active_panel_visibility)
+
+    def _project_columns(self, full_rows, sign_data):
+        decorate = getattr(self.owner, "watch_surge_signs", None)
+        if decorate is not None and self.surge_alerts_enabled:
+            sign_data = decorate(sign_data)
+        super()._project_columns(full_rows, sign_data)
+
+    def _request_surge_updates(self):
+        request = getattr(self.owner, "request_watch_surge_alerts", None)
+        if request is not None:
+            request()
+
+    def _refresh_from_function(self):
+        # The legacy widget keeps its complete renderer and display settings,
+        # while the owner supplies one shared asynchronous market feed.
+        if hasattr(self.owner, "market_worker"):
+            rows = getattr(self.owner, "_watch_rows", [])
+            if rows:
+                self._project_columns(rows, getattr(self.owner, "_watch_sign", []))
+            self.owner.request_watch_quotes()
+        else:
+            super()._refresh_from_function()
+
+    def _toggle_surge_alerts(self, checked):
+        self.set_surge_alerts_enabled(checked)
+        if checked and self.isVisible():
+            self._surge_poll_timer.start()
+        else:
+            self._surge_poll_timer.stop()
+        self._request_surge_updates()
+
+    def _add_surge_menu(self, menu):
+        alert_toggle = QAction("急拉提醒", menu, checkable=True)
+        alert_toggle.setChecked(self.surge_alerts_enabled)
+        alert_toggle.toggled.connect(self._toggle_surge_alerts)
+        menu.addAction(alert_toggle)
+
+        history = menu.addMenu("今日急拉记录")
+        history.setToolTipsVisible(True)
+        for alert in reversed(self.owner.today_watch_surge_alerts()):
+            quote = self.owner.quote_cache.get(alert.code)
+            label = f"{alert.code} {quote.name}" if quote else alert.code
+            stamp = alert.timestamp.astimezone(WATCH_SURGE_CLOCK).strftime("%H:%M")
+            action = history.addAction(f"{stamp}  {label}  {alert.gain_pct:+.2f}% · {alert.turnover_multiple:.2f}×")
+            action.setToolTip(self.owner.watch_surge_details(alert))
+        if not history.actions():
+            history.addAction("今日暂无记录").setEnabled(False)
 
     def contextMenuEvent(self, event) -> None:
         menu = QMenu(self)
@@ -2082,6 +1177,7 @@ class LegacyCompactWindow(LegacyStockWidget.FloatLabel):
             act.toggled.connect(lambda checked, n=name: self.set_flag(n, checked))
             sub_cols.addAction(act)
         menu.addMenu(sub_cols)
+        self._add_surge_menu(menu)
 
         act_header = QAction("显示表头", menu, checkable=True)
         act_header.setChecked(self.header_visible)
@@ -2109,13 +1205,24 @@ class LegacyCompactWindow(LegacyStockWidget.FloatLabel):
         menu.addAction(quit_action)
         menu.exec(event.globalPos())
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        redraw = getattr(self.owner, "_redraw_watch_surge", None)
+        if redraw is not None:
+            redraw()
+        if self.surge_alerts_enabled:
+            self._surge_poll_timer.start()
+        self._request_surge_updates()
+
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
+        self._surge_poll_timer.stop()
+        self._request_surge_updates()
         if getattr(self.owner, "_compact_mode_active", False) and not getattr(self.owner, "_closing", False):
             self.owner.show_main_after_compact_hidden()
 
 
-class MainWindow(QMainWindow):
+class MainWindow(AiWorkspaceMixin, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{DISPLAY_NAME} {APP_VERSION}")
@@ -2124,7 +1231,28 @@ class MainWindow(QMainWindow):
         self.quotes = QuoteService()
         self.quote_cache: dict[str, Quote] = {}
         self.money_flow_cache: dict[str, MoneyFlow] = {}
-        self.daily_kline_cache: dict[str, list[DailyKLine]] = load_cached_daily_klines()
+        self.market_database = MarketDatabase(Path(CONFIG_DIR) / "market.sqlite3")
+        self._startup_data_error = ""
+        try:
+            self.market_database.import_legacy_cache(CODEX_KLINE_FILE)
+        except (ValueError, OSError) as exc:
+            self._startup_data_error = f"旧历史缓存迁移失败，原文件保留：{exc}"
+        self.daily_kline_cache: dict[str, list[DailyKLine]] = {}
+        for dataset in self.market_database.overview():
+            if dataset["interval"] == "1d" and dataset["adjustment"] == "qfq":
+                code = dataset["code"]
+                self.daily_kline_cache[code] = [DailyKLine(**row) for row in self.market_database.load_bars(code)]
+        self.trading_engine = TradingEngine(self.market_database)
+        self.trading_engine.synchronize(self.store.data, initial=True)
+        if self._startup_data_error:
+            self.trading_engine.publish("system.error", {"message": self._startup_data_error})
+        self.store.on_saved = self.trading_engine.synchronize
+        self.market_worker = MarketDataCoordinator(QuoteService, self,
+            bar_sink=lambda code, bars, database=self.market_database:
+                database.save_bars(code, [bar.__dict__.copy() for bar in bars], adjustment="qfq"))
+        self.market_worker.result_ready.connect(self._market_result)
+        self.market_worker.error.connect(self._market_error)
+        self._watch_rows, self._watch_sign = [], []
         self.intraday_cache: dict[str, list[IntradayPoint]] = {}
         self._money_flow_last_fetch: dt.datetime | None = None
         self._daily_kline_last_fetch: dt.datetime | None = dt.datetime.now() if self.daily_kline_cache else None
@@ -2138,6 +1266,11 @@ class MainWindow(QMainWindow):
         self._compact_timer_was_active = False
         self._compact_top_timer_was_active = False
         self._closing = False
+        self._watch_surge_alerts: list[SurgeAlert] = []
+        self.surge_worker = SurgeAlertCoordinator(self)
+        self.surge_worker.alert_ready.connect(self._on_watch_surge_alert)
+        self.surge_worker.alert_updated.connect(self._on_watch_surge_update)
+        self._restore_watch_surge_alerts()
         self._startup_light_refresh = True
         self._last_snapshot_write: dt.datetime | None = None
         self._pending_page_render = False
@@ -2146,10 +1279,12 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_tray()
+        self.init_ai_workspace()
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.save_main_window_state)
             app.aboutToQuit.connect(self.shutdown_compact)
+            app.aboutToQuit.connect(self.shutdown_background)
         self.timer = QTimer(self)
         self.timer.timeout.connect(lambda: self.refresh_quotes(auto=True))
         self.timer.start(self.store.refresh_seconds * 1000)
@@ -2230,13 +1365,12 @@ class MainWindow(QMainWindow):
 
         pages = [
             ("总览", "账户、风险、自选雷达和持仓快照。", self._overview_tab),
-            ("行情交易", "自选股行情、限价委托和未成交订单。", self._market_tab),
-            ("持仓", "持仓买卖、加仓减仓和清仓入口。", self._position_tab),
-            ("AI 工作台", "外部 AI 多智能体分析、候选指令、报告中心和审批入口。", self._agent_tab),
+            ("行情交易", "行情、活动委托与持仓统一查看；已有持仓可以继续买入。", self._trading_workspace_tab),
+            ("AI 工作台", "AI 分析、候选指令、报告和连接设置。", self._ai_workspace_tab),
             ("复盘", "持仓复盘、账户曲线、操作者表现和交易质量。", self._review_workspace_tab),
             ("策略", "内置量化信号、风控规则和 AI 可调用策略上下文。", self._strategy_tab),
             ("日志", "交易记录与 AI 托管日志。", self._log_workspace_tab),
-            ("AI 设置", "OpenAI-compatible API、Codex JSON 指令和模型配置。", self._ai_tab),
+            ("数据与任务", "本地历史数据、CSV 导入导出与运行事件。", self._data_tab),
         ]
         self.nav_meta: list[dict[str, str]] = []
         for label, hint, factory in pages:
@@ -2286,6 +1420,8 @@ class MainWindow(QMainWindow):
         elif label == "行情交易":
             self.render_market()
             self.render_pending_orders()
+            self.render_positions()
+            self.render_position_analysis()
         elif label == "持仓":
             self.render_positions()
             self.render_position_analysis()
@@ -2303,8 +1439,25 @@ class MainWindow(QMainWindow):
         elif label == "日志":
             self.render_trades()
             self.render_ai_logs()
-        elif label == "AI 设置":
-            pass
+        elif label == "数据与任务":
+            self.data_manager.refresh_rows()
+
+    def _trading_workspace_tab(self):
+        tabs = QTabWidget()
+        tabs.addTab(self._market_tab(), "行情与委托")
+        tabs.addTab(self._position_tab(), "持仓与操作")
+        tabs.currentChanged.connect(lambda _index: self.render_current_page())
+        return tabs
+
+    def _ai_workspace_tab(self):
+        tabs = QTabWidget()
+        tabs.addTab(self._agent_tab(), "分析与指令")
+        tabs.addTab(self._ai_tab(), "连接与设置")
+        return tabs
+
+    def _data_tab(self):
+        self.data_manager = DataManagerPanel(self)
+        return self.data_manager
 
     def _metric_card(self, title: str) -> tuple[QFrame, QLabel, QLabel]:
         card = QFrame()
@@ -2774,6 +1927,9 @@ class MainWindow(QMainWindow):
         catalog_hint = QLabel("这些策略可在“设置 - 策略组合”中启用/停用；启用项会写入 strategy_context，供用户和外部 AI 同步读取。")
         catalog_hint.setWordWrap(True)
         catalog_layout.addWidget(catalog_hint)
+        self.strategy_family_status = QLabel()
+        self.strategy_family_status.setWordWrap(True)
+        catalog_layout.addWidget(self.strategy_family_status)
         self.strategy_catalog_table = QTableWidget(0, 6)
         self.strategy_catalog_table.setHorizontalHeaderLabels(["策略", "状态", "组合", "定义/作用", "输入/输出", "AI 调用方式"])
         self.strategy_catalog_table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
@@ -3488,6 +2644,8 @@ class MainWindow(QMainWindow):
             self.compact_window = LegacyCompactWindow(self, cfg)
             self.compact_window.set_on_change(lambda: self.save_compact_config(refresh_quotes=False))
             self.compact_window.set_open_settings_callback(self.open_main_settings)
+            if hasattr(self, "market_worker"):
+                self.request_watch_quotes()
             return True
         return False
 
@@ -3504,6 +2662,97 @@ class MainWindow(QMainWindow):
             self.compact_window.set_codes(watchlist)
         if list(self.compact_window.checked_codes) != list(checked):
             self.compact_window.set_checked_codes(checked)
+
+    def today_watch_surge_alerts(self) -> list[SurgeAlert]:
+        today = watch_surge_now().date()
+        return [alert for alert in self._watch_surge_alerts
+                if alert.timestamp.astimezone(WATCH_SURGE_CLOCK).date() == today]
+
+    def _remember_watch_surge_alert(self, alert: SurgeAlert) -> bool:
+        now = watch_surge_now()
+        stamp = alert.timestamp.astimezone(WATCH_SURGE_CLOCK)
+        if stamp.date() != now.date() or stamp > now:
+            return False
+        history = self.today_watch_surge_alerts()
+        if any(item.code == alert.code and abs(item.timestamp - stamp) < dt.timedelta(minutes=30)
+               for item in history):
+            return False
+        self._watch_surge_alerts = sorted([*history, alert], key=lambda item: item.timestamp)
+        return True
+
+    def _restore_watch_surge_alerts(self) -> None:
+        for topic, accept in ((WATCH_SURGE_EVENT, self._remember_watch_surge_alert),
+                              (WATCH_SURGE_CONTEXT_EVENT, self._apply_watch_surge_reference)):
+            events = self.market_database.recent_events(2048, event_type=topic)
+            for event in reversed(events):
+                try:
+                    accept(SurgeAlert.from_dict(event["data"]))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+        self.surge_worker.seed(self._watch_surge_alerts)
+        for alert in self._watch_surge_alerts:
+            self._schedule_watch_surge_expiry(alert)
+
+    def request_watch_surge_alerts(self) -> None:
+        watch = self.compact_window
+        active = not self._closing and watch is not None and watch.isVisible() and watch.surge_alerts_enabled
+        self.surge_worker.request(list(watch.checked_codes) if active else [])
+
+    @staticmethod
+    def watch_surge_details(alert: SurgeAlert) -> str:
+        stamp = alert.timestamp.astimezone(WATCH_SURGE_CLOCK).strftime("%H:%M")
+        caption = (f"急拉 {stamp}  {alert.gain_pct:+.2f}% · {alert.turnover_multiple:.2f}×"
+                   f"\n收盘价 {alert.price:g} · 前5分钟成交额中位数为基准")
+        if alert.benchmark_name:
+            change = alert.benchmark_gain_pct
+            caption += f"\n参照 {alert.benchmark_name}  " + ("同期暂无数据" if change is None else f"{change:+.2f}%")
+        return caption
+
+    def watch_surge_signs(self, signs):
+        now = watch_surge_now()
+        recent = {alert.code: alert for alert in self.today_watch_surge_alerts()
+                  if dt.timedelta(0) <= now - alert.timestamp < WATCH_SURGE_DISPLAY}
+        annotated = []
+        for sign in signs:
+            clean = {key: value for key, value in sign.items() if key != "surge_alert"}
+            alert = recent.get(clean.get("code"))
+            if alert is not None:
+                clean["surge_alert"] = {"active": True, "tooltip": self.watch_surge_details(alert)}
+            annotated.append(clean)
+        return annotated
+
+    def _on_watch_surge_alert(self, alert: SurgeAlert) -> None:
+        watch = self.compact_window
+        if (self._closing or watch is None or not watch.isVisible() or not watch.surge_alerts_enabled
+                or alert.code not in watch.checked_codes or not self._remember_watch_surge_alert(alert)):
+            return
+        self.trading_engine.publish(WATCH_SURGE_EVENT, alert.to_dict())
+        self._redraw_watch_surge()
+        self._schedule_watch_surge_expiry(alert)
+
+    def _schedule_watch_surge_expiry(self, alert: SurgeAlert) -> None:
+        expires = alert.timestamp + WATCH_SURGE_DISPLAY - watch_surge_now()
+        if expires > dt.timedelta(0):
+            QTimer.singleShot(int(expires.total_seconds() * 1000) + 1, self, self._redraw_watch_surge)
+
+    def _apply_watch_surge_reference(self, alert: SurgeAlert) -> bool:
+        if alert.benchmark_gain_pct is None:
+            return False
+        for index, prior in enumerate(self._watch_surge_alerts):
+            if prior.code == alert.code and prior.timestamp == alert.timestamp and prior != alert:
+                self._watch_surge_alerts[index] = alert
+                return True
+        return False
+
+    def _on_watch_surge_update(self, alert: SurgeAlert) -> None:
+        if not self._closing and self._apply_watch_surge_reference(alert):
+            self.trading_engine.publish(WATCH_SURGE_CONTEXT_EVENT, alert.to_dict())
+            self._redraw_watch_surge()
+
+    def _redraw_watch_surge(self) -> None:
+        watch = self.compact_window
+        if not self._closing and watch is not None and watch.isVisible() and self._watch_rows:
+            watch._project_columns(self._watch_rows, self._watch_sign)
 
     def exit_compact_mode(self) -> None:
         self._compact_mode_active = False
@@ -3550,7 +2799,31 @@ class MainWindow(QMainWindow):
                 pass
             self.compact_window.hide()
 
+    def shutdown_background(self) -> None:
+        self.market_worker.shutdown()
+        self.surge_worker.shutdown(wait_ms=5500)
+        self.shutdown_ai_workspace()
+        self.data_manager.tasks.shutdown()
+        self.trading_engine.close()
+
     def quit_app(self) -> None:
+        self._closing = True
+        self.timer.stop()
+        self.codex_timer.stop()
+        if self.compact_window is not None:
+            self.compact_window.timer.stop()
+            self.compact_window._keep_top_timer.stop()
+            self.compact_window._surge_poll_timer.stop()
+        self.market_worker.shutdown()
+        self.surge_worker.shutdown()
+        if not self.shutdown_ai_workspace() or not self.data_manager.tasks.shutdown():
+            self.status.setText("正在停止后台分析和数据任务…")
+            QTimer.singleShot(200, self.quit_app)
+            return
+        if self.market_worker.is_running or self.surge_worker.is_running:
+            self.status.setText("正在停止后台行情任务…")
+            QTimer.singleShot(200, self.quit_app)
+            return
         panel = getattr(self, "local_strategy_panel", None)
         worker = getattr(panel, "worker", None)
         if worker is not None and worker.isRunning():
@@ -3558,7 +2831,17 @@ class MainWindow(QMainWindow):
             self.status.setText("正在停止离线回测，完成当前股票后退出…")
             QTimer.singleShot(200, self.quit_app)
             return
+        signal_worker = getattr(panel, "signal_worker", None)
+        if signal_worker is not None and signal_worker.isRunning():
+            signal_worker.requestInterruption()
+            self.status.setText("正在停止分钟策略任务…")
+            QTimer.singleShot(200, self.quit_app)
+            return
         self.save_main_window_state()
+        if not self.trading_engine.close(timeout=0.1):
+            self.status.setText("正在保存运行事件…")
+            QTimer.singleShot(200, self.quit_app)
+            return
         self._closing = True
         try:
             self.timer.stop()
@@ -3574,6 +2857,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self.shutdown_compact()
+        self.shutdown_background()
         self.hide()
         app = QApplication.instance()
         if app is not None:
@@ -3664,102 +2948,114 @@ class MainWindow(QMainWindow):
         return None
 
     def refresh_quotes(self, auto: bool = False) -> None:
-        pending_codes = [str(order.get("code") or "") for order in self.store.active_pending_orders()]
-        codes = self.store.watchlist + list(self.store.positions().keys()) + pending_codes + MARKET_GATE_CODES
+        if self._closing:
+            return
+        pending = [str(order.get("code") or "") for order in self.store.active_pending_orders()]
+        codes = list(dict.fromkeys(self.store.watchlist + list(self.store.positions()) + pending + MARKET_GATE_CODES))
         if not auto:
             self.set_auto_timer_seconds(self.store.refresh_seconds)
         if auto:
-            skip_reason = self.auto_refresh_skip_reason(codes)
-            if skip_reason:
-                self.status.setText(f"{skip_reason}：{now_str()}")
+            skip = self.auto_refresh_skip_reason(codes)
+            if skip:
+                self.status.setText(f"{skip}：{now_str()}")
                 return
-        try:
-            fetched = self.quotes.fetch(codes)
+        startup = auto and self._startup_light_refresh
+        self._startup_light_refresh = False
+        self.market_worker.request(codes, force=not auto, include_history=not startup,
+                                   watch_request=self.watch_request())
+        if not auto:
+            self.status.setText("后台刷新中：先更新报价，再补齐历史 K 线…")
+
+    def watch_request(self):
+        watch = self.compact_window
+        if watch is None:
+            return None
+        return {"codes": list(watch.checked_codes), "short_code": watch.short_code,
+                "name_length": watch.name_length, "b1s1_display": watch.b1s1_display}
+
+    def request_watch_quotes(self):
+        if self._closing:
+            return
+        # Display sliders can emit dozens of changes. Merge them on the GUI
+        # timer before starting a quote request, preserving the final settings.
+        if not hasattr(self, "_watch_request_timer"):
+            self._watch_request_timer = QTimer(self)
+            self._watch_request_timer.setSingleShot(True)
+            self._watch_request_timer.timeout.connect(self._dispatch_watch_quotes)
+        if not self._watch_request_timer.isActive():
+            self._watch_request_timer.start(300)
+
+    def _dispatch_watch_quotes(self):
+        if self._closing:
+            return
+        self.market_worker.request(self.store.watchlist, include_history=False,
+                                   watch_request=self.watch_request())
+
+    def _market_error(self, message):
+        self.status.setText("行情刷新异常：" + str(message))
+        self.trading_engine.publish("system.error", {"message": str(message)})
+
+    def _market_result(self, result):
+        if self._closing:
+            return
+        phase = result.get("phase", "")
+        if phase == "progress":
+            stage = {"daily": "历史日K", "flows": "资金流", "intraday": "分时"}.get(result.get("stage"), "历史")
+            self.status.setText(f"后台补齐 {result.get('symbol', '')} {stage}…")
+            return
+        if phase == "complete":
+            if getattr(self, "_pending_kline_export", False):
+                self.write_codex_kline_history()
+                self._pending_kline_export = False
+            self.schedule_current_page_render()
+            return
+        fetched = result.get("quotes") or {}
+        if fetched:
             self.quote_cache.update(fetched)
             self.record_price_history(fetched)
-            light_startup = bool(auto and getattr(self, "_startup_light_refresh", False))
-            if light_startup:
-                now = dt.datetime.now()
-                self._startup_light_refresh = False
-                self._money_flow_last_fetch = now
-                self._intraday_last_fetch = now
-            else:
-                self.refresh_money_flows(codes, force=not auto)
-                self.refresh_daily_klines(codes, force=not auto)
-                self.refresh_intraday_points(codes, force=not auto)
+            # Quote delivery stays ahead of slow history requests. Only the
+            # GUI owner mutates the ledger, in arrival order.
             executed = self.try_execute_pending_orders()
             self.local_strategy_panel.on_quotes_refreshed()
-            mode = "启动轻量刷新" if light_startup else "自动刷新" if auto else "手动刷新"
-            suffix = f"，成交 {executed} 笔委托" if executed else ""
-            self.status.setText(f"{mode}：{now_str()}，返回 {len(fetched)} 个代码{suffix}")
-        except Exception as exc:
-            mode = "自动刷新" if auto else "手动刷新"
-            self.status.setText(f"{mode}失败：{exc}")
-        self.render_all()
+            self.trading_engine.publish("market.quote", {"codes": list(fetched), "message": f"报价 {len(fetched)} 个，成交 {executed} 笔"})
+            self.status.setText(f"报价更新：{now_str()}，{len(fetched)} 个代码" + (f"，成交 {executed} 笔" if executed else ""))
+        self.money_flow_cache.update(result.get("flows") or {})
+        self.intraday_cache.update(result.get("intraday") or {})
+        if result.get("intraday"):
+            self.local_strategy_panel.on_intraday_refreshed()
+        for code, bars in (result.get("bars") or {}).items():
+            if not bars:
+                continue
+            if not result.get("bar_persisted", False):
+                self._market_error(f"{code} 历史尚未保存，保留原缓存")
+                continue
+            self.daily_kline_cache[code] = bars
+            self.trading_engine.publish("market.history", {"code": code, "message": f"历史日K {len(bars)} 根"})
+        if result.get("bars"):
+            self._pending_kline_export = True
+            self.local_strategy_panel.on_quotes_refreshed()
+        if phase == "watch" and result.get("watch_request") == self.watch_request():
+            if result.get("errors") or not result.get("watch_valid", True):
+                if self.compact_window is not None:
+                    self.compact_window._show_error("行情暂时不可用，保留上次结果")
+            else:
+                self._watch_rows = result["watch_rows"]
+                self._watch_sign = result.get("watch_sign") or []
+            if self.compact_window is not None and not result.get("errors"):
+                self.compact_window._clear_error()
+                self.compact_window._project_columns(self._watch_rows, self._watch_sign)
+        self.schedule_current_page_render()
+        self.write_codex_snapshot()
+
 
     def refresh_money_flows(self, codes: list[str], force: bool = False) -> None:
-        now = dt.datetime.now()
-        if not force and self._money_flow_last_fetch is not None:
-            if (now - self._money_flow_last_fetch).total_seconds() < 120:
-                return
-        a_codes: list[str] = []
-        for code in codes:
-            norm = normalize_code(code)
-            if norm and not norm.startswith("hk") and norm not in a_codes:
-                a_codes.append(norm)
-        a_codes = a_codes[:12]
-        if not a_codes:
-            return
-        self._money_flow_last_fetch = now
-        try:
-            flows = self.quotes.fetch_money_flows(a_codes)
-            if flows:
-                self.money_flow_cache.update(flows)
-        except Exception:
-            return
+        self.market_worker.request(codes, force=force, include_history=True,
+                                   daily_codes=[], flow_codes=codes, intraday_codes=[])
+
 
     def refresh_daily_klines(self, codes: list[str], force: bool = False) -> None:
-        now = dt.datetime.now()
-        if not force and self._daily_kline_last_fetch is not None:
-            if (now - self._daily_kline_last_fetch).total_seconds() < 20:
-                return
-        # Per-symbol freshness and rotating bounded batches prevent a large
-        # watchlist (or a failing first symbol) from starving later symbols.
-        universe = list(dict.fromkeys(norm for code in codes if (norm := normalize_code(code))))
-        fetched_at = getattr(self, "_daily_kline_fetched_at", {})
-        attempted_at = getattr(self, "_daily_kline_attempted_at", {})
-        self._daily_kline_fetched_at = fetched_at
-        self._daily_kline_attempted_at = attempted_at
-        requested: list[str] = []
-        start = getattr(self, "_daily_kline_cursor", 0) % len(universe) if universe else 0
-        for offset in range(len(universe)):
-            index = (start + offset) % len(universe)
-            code = universe[index]
-            successful = fetched_at.get(code)
-            attempted = attempted_at.get(code)
-            if not force and successful and (now - successful).total_seconds() < 1800:
-                continue
-            if not force and attempted and (now - attempted).total_seconds() < 60:
-                continue
-            requested.append(code)
-            self._daily_kline_cursor = (index + 1) % len(universe)
-            if not force and len(requested) >= 4:
-                break
-        if not requested:
-            return
-        self._daily_kline_last_fetch = now
-        for code in requested:
-            attempted_at[code] = now
-        try:
-            rows = self.quotes.fetch_daily_klines(requested)
-            if rows:
-                self.daily_kline_cache.update(rows)
-                for code, bars in rows.items():
-                    if bars:
-                        fetched_at[code] = now
-                self.write_codex_kline_history()
-        except Exception:
-            return
+        self.market_worker.request(codes, force=force, include_history=True, daily_codes=codes)
+
 
     def refresh_stale_daily_klines(self) -> None:
         if self._closing:
@@ -3770,24 +3066,9 @@ class MainWindow(QMainWindow):
         self.write_codex_snapshot(force=True)
 
     def refresh_intraday_points(self, codes: list[str], force: bool = False) -> None:
-        now = dt.datetime.now()
-        if not force and self._intraday_last_fetch is not None:
-            if (now - self._intraday_last_fetch).total_seconds() < max(20, self.store.refresh_seconds):
-                return
-        universe = list(dict.fromkeys(norm for code in codes if (norm := normalize_code(code))))
-        start = getattr(self, "_intraday_cursor", 0) % len(universe) if universe else 0
-        rotated = universe[start:] + universe[:start]
-        requested = rotated if force else rotated[:4]
-        if not requested:
-            return
-        self._intraday_cursor = (start + len(requested)) % len(universe)
-        self._intraday_last_fetch = now
-        try:
-            rows = self.quotes.fetch_intraday_points(requested)
-            if rows:
-                self.intraday_cache.update(rows)
-        except Exception:
-            return
+        self.market_worker.request(codes, force=force, include_history=True,
+                                   daily_codes=[], flow_codes=[], intraday_codes=codes)
+
 
     def render_all(self) -> None:
         self.render_account()
@@ -4407,18 +3688,30 @@ class MainWindow(QMainWindow):
         ]
 
     def strategy_pack_context(self) -> dict[str, Any]:
-        enabled = [item for item in self.active_strategy_definitions() if item.get("enabled")]
-        disabled = [str(item.get("id")) for item in self.active_strategy_definitions() if not item.get("enabled")]
+        definitions = self.active_strategy_definitions()
+        enabled = [item for item in definitions if item["enabled"]]
+        enabled_set = {item["id"] for item in enabled}
+        families = [
+            {
+                "id": family_id, "name": name, "strategy_ids": list(ids), "context_keys": list(keys),
+                "enabled": any(strategy_id in enabled_set for strategy_id in ids),
+                "enabled_ids": [strategy_id for strategy_id in ids if strategy_id in enabled_set],
+                "disabled_ids": [strategy_id for strategy_id in ids if strategy_id not in enabled_set],
+            }
+            for family_id, name, ids, keys in STRATEGY_FAMILIES
+        ]
         return {
             "name": "本地缠论笔结构 + 独立趋势参考 + 执行风控",
             "version": APP_VERSION,
-            "enabled_ids": [str(item.get("id")) for item in enabled],
-            "disabled_ids": disabled,
+            "families": families,
+            "enabled_ids": [item["id"] for item in enabled],
+            "disabled_ids": [item["id"] for item in definitions if not item["enabled"]],
             "enabled_definitions": enabled,
             "ai_onboarding": {
                 "read_first": [
-                    "先读 strategy_pack.enabled_definitions，确认用户启用哪些策略。",
-                    "缠论笔结构候选见 local_structure；不把CAN SLIM近新高/均线强势要求强加给结构二买。",
+                    "先读 strategy_pack.families 和 enabled_definitions，确认用户启用哪些策略。两套体系可独立使用。",
+                    "缠论每股状态读 local_structure.overview，区分 observation 和 confirmed；委托候选及可用性读 local_structure.candidates。",
+                    "旧版 chanlun_structures 的近似画像与这里的笔结构模型口径不同。新版读取 local_structure，并按确认时间、是否为最新K和 eligible 一起判断。",
                     "仅在用户启用时读取 market_gate，其颜色属于市场观察，不作为开仓否决。",
                     "只有用户启用 canslim_radar 时才读取其分桶和评分作为独立参考，不要求缠论信号同时满足它。",
                     "最后结合 risk_audit、pending_orders、cash、T+1 和每手规则形成候选指令。",
@@ -4912,7 +4205,7 @@ class MainWindow(QMainWindow):
         latest_curve = curve_rows[-1] if curve_rows else {}
         max_drawdown = min((float(row.get("drawdown_pct") or 0) for row in curve_rows), default=0.0)
         return {
-            "note": "These are deterministic local strategy/risk signals for the AI to analyze. They are not an AI-generated conclusion.",
+            "note": "本地策略的启用状态见 strategy_pack。缠论每股结构总览见 local_structure.overview，观察、确认和委托资格各有字段。",
             "generated_at": now_str(),
             "strategy_pack": self.strategy_pack_context(),
             "local_structure": self.local_strategy_panel.context(),
@@ -5471,13 +4764,20 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "strategy_catalog_table"):
             return
         self.local_strategy_panel.refresh_rows()
+        pack = self.strategy_pack_context()
+        self.strategy_family_status.setText(" · ".join(
+            f"{family['name']} {len(family['enabled_ids'])}/{len(family['strategy_ids'])} 启用"
+            for family in pack["families"]
+        ))
+        family_names = {strategy_id: family["name"] for family in pack["families"]
+                        for strategy_id in family["strategy_ids"]}
         catalog = self.strategy_catalog_rows()
         self.strategy_catalog_table.setRowCount(len(catalog))
         for row, item in enumerate(catalog):
             values = [
                 str(item.get("name") or ""),
                 str(item.get("status") or ""),
-                str(item.get("group") or ""),
+                family_names.get(item["id"], item["group"]),
                 str(item.get("definition") or ""),
                 f"输入：{item.get('inputs') or ''}\n输出：{item.get('outputs') or ''}",
                 str(item.get("usage") or ""),
@@ -5557,7 +4857,8 @@ class MainWindow(QMainWindow):
                     cell.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         preview = {
-            "strategy_pack": self.strategy_pack_context(),
+            "strategy_pack": pack,
+            "local_structure": self.local_strategy_panel.context(refresh=False),
             "strategy_catalog": catalog,
             "historical_data": self.historical_data_summary(),
             "market_gate": self.market_gate_profile(),
@@ -5902,103 +5203,6 @@ class MainWindow(QMainWindow):
                 f.write(content)
         return report_path
 
-    def generate_agent_report(self) -> None:
-        self.save_ai_config()
-        ai = self.store.data.get("ai") or {}
-        if not ai.get("api_key"):
-            QMessageBox.warning(self, "缺少 API Key", "AI 多智能体分析需要先在“AI 接入”页填写 OpenAI-compatible API Key。")
-            self.status.setText("未生成 AI 分析：缺少 API Key")
-            return
-
-        pipeline_cfg = self.store.ai_pipeline_config()
-        pipeline_agents = [agent.copy() for agent in pipeline_cfg.get("agents", []) if agent.get("enabled", True)]
-        if not pipeline_agents:
-            pipeline_agents = [agent.copy() for agent in DEFAULT_AI_PIPELINE]
-        snapshot = self.account_snapshot()
-        payload = {
-            "model": ai.get("model") or "gpt-4.1-mini",
-            "messages": [
-                {"role": "system", "content": self.ai_agent_prompt()},
-                {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)},
-            ],
-            "temperature": 0.2,
-        }
-        max_retries = int(pipeline_cfg.get("max_retries", 2))
-        attempts: list[dict[str, Any]] = []
-        try:
-            report = None
-            content = ""
-            for attempt in range(max_retries + 1):
-                attempt_no = attempt + 1
-                self.status.setText(f"正在请求 AI 多智能体分析... 第 {attempt_no}/{max_retries + 1} 次")
-                QApplication.processEvents()
-                try:
-                    resp = requests.post(
-                        (ai.get("api_base") or "https://api.openai.com/v1").rstrip("/") + "/chat/completions",
-                        headers={"Authorization": "Bearer " + ai["api_key"], "Content-Type": "application/json"},
-                        json=payload,
-                        timeout=60,
-                    )
-                    resp.raise_for_status()
-                    content = resp.json()["choices"][0]["message"]["content"]
-                    report = self.normalize_ai_agent_report(self.extract_json_payload(content), content)
-                    attempts.append({"attempt": attempt_no, "status": "success"})
-                    break
-                except Exception as attempt_exc:
-                    attempts.append({"attempt": attempt_no, "status": "failed", "error": str(attempt_exc)})
-                    if attempt >= max_retries:
-                        raise
-            if report is None:
-                raise ValueError("AI 分析未返回有效报告。")
-            report["snapshot"] = snapshot
-            report["pipeline"] = {"max_retries": max_retries, "agents": pipeline_agents}
-            report["attempts"] = attempts
-            report_path = self.write_ai_report_markdown(report)
-            report["markdown_report"] = report_path
-            self.store.append_agent_report(report)
-            self.store.append_ai_log(
-                {
-                    "source": "AI 多智能体分析",
-                    "operator": "AI",
-                    "summary": report.get("summary", ""),
-                    "submitted": 0,
-                    "cancelled": 0,
-                    "amended": 0,
-                    "filled": 0,
-                    "errors": [],
-                    "report_id": report.get("id"),
-                    "report_file": report_path,
-                    "commands": report.get("commands") or [],
-                    "pipeline": report.get("pipeline"),
-                    "attempts": attempts,
-                    "snapshot": snapshot,
-                    "response": content,
-                }
-            )
-            self.render_agent_report(report)
-            self.render_ai_logs()
-            self.render_overview()
-            self.render_agent_pipeline()
-            self.status.setText(f"已生成 AI 多智能体分析并保存报告：{report_path}")
-        except Exception as exc:
-            self.store.append_ai_log(
-                {
-                    "source": "AI 多智能体分析",
-                    "operator": "AI",
-                    "summary": "AI 多智能体分析失败",
-                    "submitted": 0,
-                    "cancelled": 0,
-                    "amended": 0,
-                    "filled": 0,
-                    "errors": [str(exc)],
-                    "pipeline": {"max_retries": max_retries, "agents": pipeline_agents},
-                    "attempts": attempts,
-                    "snapshot": snapshot,
-                }
-            )
-            self.render_ai_logs()
-            self.status.setText(f"AI 多智能体分析失败：{exc}")
-            QMessageBox.warning(self, "AI 分析失败", str(exc))
 
     def render_agent_report(self, report: dict[str, Any] | None = None) -> None:
         if not hasattr(self, "agent_table"):
@@ -6330,96 +5534,6 @@ class MainWindow(QMainWindow):
         self.render_agent_chat()
         self.status.setText("Agent Chatroom 对话已清空。")
 
-    def send_agent_chat(self) -> None:
-        if not hasattr(self, "agent_chat_input"):
-            return
-        question = self.agent_chat_input.text().strip()
-        if not question:
-            self.status.setText("请输入要追问 AI 的问题。")
-            return
-        self.save_ai_config()
-        ai = self.store.data.get("ai") or {}
-        if not ai.get("api_key"):
-            QMessageBox.warning(self, "缺少 API Key", "Agent Chatroom 需要先在“AI 设置”页填写 OpenAI-compatible API Key。")
-            self.status.setText("未发送 Agent Chatroom：缺少 API Key")
-            return
-
-        self.store.append_agent_chat("user", question)
-        self.agent_chat_input.clear()
-        self.render_agent_chat()
-        context = self.agent_chat_context()
-        history = []
-        for item in (self.store.data.get("agent_chat") or [])[-10:]:
-            if not isinstance(item, dict):
-                continue
-            role = "assistant" if item.get("role") == "assistant" else "user"
-            history.append({"role": role, "content": str(item.get("content") or "")})
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "你是 AIStockSim 的 Agent Chatroom，只讨论模拟盘，不操作真实账户。"
-                    "回答要基于当前账户、行情、全量历史日K技术画像、当日分时/VWAP画像、风险审计、策略上下文和最新多智能体报告。"
-                    "不要只看今日涨跌幅；需要结合均线、量能、支撑压力、MACD、KDJ、VWAP/均价线、近5/15/30分钟变化、尾盘信号和近期交易质量。"
-                    "科创板买入最低200股且1股递增；卖出时如果可卖余额不足200股，只能一次性卖出剩余余额。"
-                    "如果给出买卖想法，只能用自然语言说明条件和风险，不要输出可直接执行的 JSON 指令。"
-                    "需要明确区分事实、推断和不确定性。"
-                ),
-            },
-            {"role": "user", "content": "当前模拟盘上下文 JSON：\n" + json.dumps(context, ensure_ascii=False)},
-            *history,
-        ]
-        payload = {
-            "model": ai.get("model") or "gpt-4.1-mini",
-            "messages": messages,
-            "temperature": 0.3,
-        }
-        try:
-            self.status.setText("Agent Chatroom 正在请求 AI 回复...")
-            QApplication.processEvents()
-            resp = requests.post(
-                (ai.get("api_base") or "https://api.openai.com/v1").rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + ai["api_key"], "Content-Type": "application/json"},
-                json=payload,
-                timeout=60,
-            )
-            resp.raise_for_status()
-            answer = str(resp.json()["choices"][0]["message"]["content"]).strip()
-            self.store.append_agent_chat("assistant", answer)
-            self.store.append_ai_log(
-                {
-                    "source": "Agent Chatroom",
-                    "operator": "AI",
-                    "summary": question[:120],
-                    "submitted": 0,
-                    "cancelled": 0,
-                    "amended": 0,
-                    "filled": 0,
-                    "errors": [],
-                    "snapshot": context,
-                    "response": answer,
-                }
-            )
-            self.render_agent_chat()
-            self.render_ai_logs()
-            self.status.setText("Agent Chatroom 已回复。")
-        except Exception as exc:
-            self.store.append_ai_log(
-                {
-                    "source": "Agent Chatroom",
-                    "operator": "AI",
-                    "summary": question[:120],
-                    "submitted": 0,
-                    "cancelled": 0,
-                    "amended": 0,
-                    "filled": 0,
-                    "errors": [str(exc)],
-                    "snapshot": context,
-                }
-            )
-            self.render_ai_logs()
-            self.status.setText(f"Agent Chatroom 请求失败：{exc}")
-            QMessageBox.warning(self, "Agent Chatroom 请求失败", str(exc))
 
     def open_selected_agent_report(self) -> None:
         path = ""
@@ -6564,18 +5678,29 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "清仓失败", error)
 
     def create_limit_order(self, action: str, code: str | None = None, qty: int | None = None, operator: str = "用户", reason: str = "") -> str | None:
+        if getattr(self, "_closing", False):
+            return "程序正在关闭，未处理新委托。"
         target = normalize_code(code or self.selected_market_code() or "")
         if not target:
             return "请先在行情表中选择一个股票。"
         quote = self.quote_cache.get(target)
         if not quote:
-            self.quote_cache.update(self.quotes.fetch([target]))
+            self.market_worker.request([target], include_history=False)
             quote = self.quote_cache.get(target)
         if not quote:
             return f"{target} 暂时无法取得实时价格。"
+        if quote.code != target:
+            return "报价证券代码不匹配，等待正确行情。"
         stale = quote_freshness_error(quote, dt.datetime.now())
         if stale:
             return stale
+        from live_corporate_actions import apply_known_distributions
+        try:
+            dates = apply_known_distributions(self.store, target, str(quote.asof_date))
+            if dates and hasattr(self, "trading_engine"):
+                self.trading_engine.publish("account.corporate_actions", {"code": target, "ex_dates": dates})
+        except ValueError as exc:
+            return f"分派权益待核验：{exc}"
         try:
             count = parse_order_quantity(qty if qty is not None else self.qty_spin.value())
         except ValueError as exc:
@@ -6624,107 +5749,43 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "取消失败", "该委托已成交或不存在。")
 
     def try_execute_pending_orders(self) -> int:
-        executed = 0
-        changed = False
-        for order in self.store.data.get("pending_orders") or []:
-            if order.get("status") != "ACTIVE":
-                continue
-            code = str(order.get("code") or "")
-            quote = self.quote_cache.get(code)
-            if not quote:
-                order["wait_reason"] = "缺少报价，等待刷新"
-                changed = True
-                continue
-            stale = quote_freshness_error(quote, dt.datetime.now())
-            if stale:
-                order["wait_reason"] = stale
-                changed = True
-                continue
-            order["last_price"] = round(float(quote.price), 4)
-            action = str(order.get("action") or "").upper()
-            try:
-                qty = parse_order_quantity(order.get("qty"))
-                limit_price = float(order.get("limit_price") or 0)
-            except (TypeError, ValueError, OverflowError):
-                order.update(status="FAILED", failed_at=now_str(), error="委托数量或价格无效")
-                changed = True
-                continue
-            if action not in ("BUY", "SELL") or not math.isfinite(limit_price) or limit_price <= 0:
-                order.update(status="FAILED", failed_at=now_str(), error="委托方向或价格无效")
-                changed = True
-                continue
-            local_id = str(order.get("local_signal_id") or "")
-            protective = action == "SELL" and (local_id.startswith("stop:") or ":stop:" in local_id)
-            if local_id and not protective:
-                try:
-                    confirmed = dt.date.fromisoformat(str(order.get("signal_confirmed_at") or order.get("signal_date") or ""))
-                except (TypeError, ValueError):
-                    order["wait_reason"] = "本地信号缺少可核验的确认日期，等待修正"
-                    changed = True
-                    continue
-                if confirmed >= dt.date.today():
-                    order["wait_reason"] = "日线信号须在确认日之后成交；委托持续有效"
-                    changed = True
-                    continue
-            triggered = quote.price <= limit_price if action == "BUY" else quote.price >= limit_price
-            if not triggered:
-                order["wait_reason"] = "委托价格尚未触发"
-                changed = True
-                continue
-            time_error = trading_time_error(code)
-            if time_error:
-                order["wait_reason"] = time_error
-                changed = True
+        if getattr(self, "_closing", False):
+            return 0
+        from live_corporate_actions import apply_known_distributions
+        # Entitlements and old instruction prices must be updated before raw
+        # ex-date quotes can touch protection or match a pending order.
+        now = dt.datetime.now()
+        for code, quote in self.quote_cache.items():
+            if quote.code != code or quote_freshness_error(quote, now):
                 continue
             try:
-                risk_errors = self.risk_violations_for_order(action, quote, qty, quote.price, order, check_pending_limit=False)
-                if risk_errors:
-                    order["status"] = "FAILED"
-                    order["failed_at"] = now_str()
-                    order["error"] = "风控拦截：" + "；".join(risk_errors)
-                    changed = True
-                    continue
-                reason = f"限价委托触发，委托价 {limit_price:.3f}"
-                if action == "BUY":
-                    self.store.buy(quote, qty, str(order.get("operator") or "用户"), reason,
-                                   pending_order_id=str(order.get("id") or ""))
-                else:
-                    self.store.sell(quote, qty, str(order.get("operator") or "用户"), reason,
-                                    local_only=bool(order.get("local_signal_id")),
-                                    pending_order_id=str(order.get("id") or ""))
-                order["status"] = "FILLED"
-                order.pop("wait_reason", None)
-                order["filled_at"] = now_str()
-                order["filled_price"] = round(float(quote.price), 4)
-                executed += 1
-                changed = True
-                if str(order.get("operator") or "").lower() in ("ai", "codex"):
-                    self.store.append_ai_log(
-                        {
-                            "source": "委托撮合",
-                            "operator": str(order.get("operator") or ""),
-                            "summary": f"{code} {action} {qty} 股触发成交，成交价 {quote.price:.3f}",
-                            "submitted": 0,
-                            "cancelled": 0,
-                            "amended": 0,
-                            "filled": 1,
-                            "errors": [],
-                            "orders": [order],
-                        }
-                    )
-            except ValueError as exc:
-                order["wait_reason"] = str(exc)
-                changed = True
-            except Exception as exc:
-                order["status"] = "FAILED"
-                order["failed_at"] = now_str()
-                order["error"] = str(exc)
-                changed = True
-        if changed:
-            self.store.save()
-        return executed
+                dates = apply_known_distributions(self.store, code, str(quote.asof_date))
+                if dates and hasattr(self, "trading_engine"):
+                    self.trading_engine.publish("account.corporate_actions", {"code": code, "ex_dates": dates})
+            except ValueError as error:
+                # The strategy and matcher retain the unprocessed-action gate;
+                # do not guess a sold holding's record-date entitlement.
+                if hasattr(self, "status"):
+                    self.status.setText(f"{code} 分派权益待核验：{error}")
+        known_history = {}
+        reader = getattr(self, "daily_kline_dicts", None)
+        if callable(reader):
+            from local_strategy_runtime import completed_bars
+            codes = {str(order.get("code") or "") for order in self.store.data.get("pending_orders", [])
+                     if order.get("status") == "ACTIVE" and order.get("action") == "BUY"
+                     and order.get("local_signal_id")
+                     and order.get("local_entry_policy", "validated") == "validated"}
+            if codes:
+                now, calendar = dt.datetime.now(), load_trading_calendar()
+                for code in codes:
+                    known_history[code], _ = completed_bars(reader(code), code, now, calendar)
+        return match_pending_orders(self.store, self.quote_cache, self.risk_violations_for_order,
+                                    sys.modules[__name__], history_by_code=known_history,
+                                    minute_history_by_code=getattr(self, "live_minute_execution_rows", {}))
 
     def execute_order(self, action: str, code: str | None = None, qty: int | None = None, operator: str = "用户", reason: str = "") -> str | None:
+        if getattr(self, "_closing", False):
+            return "程序正在关闭，未处理新委托。"
         target = normalize_code(code or self.selected_market_code() or "")
         if not target:
             return "请先在行情表中选择一个股票。"
@@ -6733,13 +5794,22 @@ class MainWindow(QMainWindow):
             return time_error
         quote = self.quote_cache.get(target)
         if not quote:
-            self.quote_cache.update(self.quotes.fetch([target]))
+            self.market_worker.request([target], include_history=False)
             quote = self.quote_cache.get(target)
         if not quote:
             return f"{target} 暂时无法取得实时价格。"
+        if quote.code != target:
+            return "报价证券代码不匹配，等待正确行情。"
         stale = quote_freshness_error(quote, dt.datetime.now())
         if stale:
             return stale
+        from live_corporate_actions import apply_known_distributions
+        try:
+            dates = apply_known_distributions(self.store, target, str(quote.asof_date))
+            if dates and hasattr(self, "trading_engine"):
+                self.trading_engine.publish("account.corporate_actions", {"code": target, "ex_dates": dates})
+        except ValueError as exc:
+            return f"分派权益待核验：{exc}"
         try:
             count = parse_order_quantity(qty if qty is not None else self.qty_spin.value())
         except ValueError as exc:
@@ -6813,62 +5883,6 @@ class MainWindow(QMainWindow):
             },
         }
 
-    def ask_ai(self) -> None:
-        self.save_ai_config()
-        ai = self.store.data.get("ai") or {}
-        if not ai.get("api_key"):
-            QMessageBox.warning(self, "缺少 API Key", "请先填写 OpenAI-compatible API Key。")
-            return
-        prompt = (
-            "你是 AIStockSim - AI模拟炒股及摸鱼盯盘工具中的交易助手。只输出 JSON 数组，不要输出 Markdown。"
-            "每个元素格式为 {\"action\":\"buy|sell|hold\", \"code\":\"sh600000\", \"qty\":100, \"limit_price\":10.5, \"reason\":\"简短理由\"}。"
-            "buy/sell 必须提供 limit_price；hold 可以省略 qty 和 limit_price。"
-            "买入委托在实时价小于等于 limit_price 时成交，卖出委托在实时价大于等于 limit_price 时成交。"
-            "首次接入先读 strategy_context.strategy_pack.enabled_definitions，仅参考用户启用的策略；禁用策略不得参与下单判断。"
-            "同股活动委托最多3条；允许ST、持仓加买和手工重复提交，不设置仓位比例上限或自动缩量。CAN SLIM 缺少基本面数据时必须标记缺项，不能编造 EPS/营收/ROE。"
-            "完整历史日K在 codex_bridge.kline_history_file，格式为 symbols[code].klines[]；不要误以为只有当日走势。"
-            "不要只根据今日涨跌幅下单；必须参考快照里的 daily_technical_profiles、intraday_profiles、strategy_context.market_rows[].technical、strategy_context.market_rows[].intraday、均线、量能、支撑压力、MACD、KDJ、VWAP/均价线、近5/15/30分钟变化和风控。"
-            "如果历史K或分时样本不足，要明确说样本不足，不能编造。"
-            "科创板买入最低200股且1股递增；卖出时如果可卖余额不足200股，只能一次性卖出剩余余额。"
-            "只允许使用快照里的股票代码；这是虚拟交易，不构成投资建议。"
-        )
-        payload = {
-            "model": ai.get("model") or "gpt-4.1-mini",
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps(self.account_snapshot(), ensure_ascii=False)},
-            ],
-            "temperature": 0.2,
-        }
-        try:
-            resp = requests.post(
-                (ai.get("api_base") or "https://api.openai.com/v1").rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + ai["api_key"], "Content-Type": "application/json"},
-                json=payload,
-                timeout=30,
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            self.ai_output.setPlainText(content)
-            self.store.append_ai_log(
-                {
-                    "source": "AI 建议",
-                    "operator": "AI",
-                    "summary": "AI 返回操作建议",
-                    "submitted": 0,
-                    "cancelled": 0,
-                    "amended": 0,
-                    "filled": 0,
-                    "errors": [],
-                    "response": content,
-                    "snapshot": self.account_snapshot(),
-                }
-            )
-            self.render_ai_logs()
-            if self.ai_auto.isChecked():
-                self.execute_ai_orders(content, "AI")
-        except Exception as exc:
-            QMessageBox.warning(self, "AI 请求失败", str(exc))
 
     def load_codex_orders(self) -> None:
         ensure_config_dir()
@@ -7080,7 +6094,7 @@ class MainWindow(QMainWindow):
                     matched_code = str(matched_order.get("code") or "")
                     quote = self.quote_cache.get(matched_code)
                     if not quote:
-                        self.quote_cache.update(self.quotes.fetch([matched_code]))
+                        self.market_worker.request([matched_code], include_history=False)
                         quote = self.quote_cache.get(matched_code)
                     qty_value = order.get("qty")
                     price_value = order.get("limit_price")
@@ -7131,7 +6145,7 @@ class MainWindow(QMainWindow):
                 continue
             quote = self.quote_cache.get(code)
             if not quote:
-                self.quote_cache.update(self.quotes.fetch([code]))
+                self.market_worker.request([code], include_history=False)
                 quote = self.quote_cache.get(code)
             if not quote:
                 errors.append(f"{code}: 暂时无法取得实时价格。")
@@ -7200,7 +6214,11 @@ def main() -> int:
     icon_path = resource_path(ICON_FILE)
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
-    win = MainWindow()
+    try:
+        win = MainWindow()
+    except (ValueError, OSError) as exc:
+        QMessageBox.critical(None, "启动失败", str(exc))
+        return 1
     win.show_restored_window()
     return app.exec()
 

@@ -1,3 +1,8 @@
+param(
+    [string]$DistPath,
+    [string]$WorkPath
+)
+
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 $previousPath = $env:PATH
@@ -25,7 +30,10 @@ try {
     $env:TMP = $env:TEMP
     $env:PYINSTALLER_CONFIG_DIR = Join-Path $PSScriptRoot 'build\pyinstaller-cache'
     New-Item -ItemType Directory -Path $env:TEMP, $env:PYINSTALLER_CONFIG_DIR -Force | Out-Null
-    & $python -m PyInstaller .\StockTradingSim.spec --clean --noconfirm
+    $buildArguments = @('.\StockTradingSim.spec', '--clean', '--noconfirm')
+    if ($DistPath) { $buildArguments += @('--distpath', $DistPath) }
+    if ($WorkPath) { $buildArguments += @('--workpath', $WorkPath) }
+    & $python -m PyInstaller @buildArguments
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
 }
 finally {

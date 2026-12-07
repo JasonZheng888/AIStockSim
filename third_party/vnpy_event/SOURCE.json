@@ -1,0 +1,27 @@
+{
+  "project": "VeighNa / vn.py",
+  "repository": "https://github.com/vnpy/vnpy",
+  "commit": "fa5206fe63836f3f8cd1ebd7168fbd19a5e2ff09",
+  "license": "MIT",
+  "modifications": "None; engine.py and __init__.py are byte-identical to the fixed upstream commit.",
+  "files": [
+    {
+      "path": "engine.py",
+      "upstream_path": "vnpy/event/engine.py",
+      "url": "https://raw.githubusercontent.com/vnpy/vnpy/fa5206fe63836f3f8cd1ebd7168fbd19a5e2ff09/vnpy/event/engine.py",
+      "sha256": "079c76f3c99ed4dc1e28dd0ba9a30991f41bfd613c9ab30b1fa0ea6f1da6b76b"
+    },
+    {
+      "path": "__init__.py",
+      "upstream_path": "vnpy/event/__init__.py",
+      "url": "https://raw.githubusercontent.com/vnpy/vnpy/fa5206fe63836f3f8cd1ebd7168fbd19a5e2ff09/vnpy/event/__init__.py",
+      "sha256": "81752eb9db5a9e9bdf7024f9a8821cf569c5994eceff9194a6ecd725dc8ed365"
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/vnpy/vnpy/fa5206fe63836f3f8cd1ebd7168fbd19a5e2ff09/LICENSE",
+      "sha256": "81294e5bcba945564df8586f1d789b016001b7b43eb4de97736679dd882cf191"
+    }
+  ]
+}

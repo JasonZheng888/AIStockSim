@@ -180,7 +180,7 @@ class OrderRuleTests(unittest.TestCase):
             store.update_pending_order(order_id=order["id"], qty=300)
         self.assertEqual(store.data, before)
 
-    def test_expired_future_session_and_below_structure_stop_do_not_cancel_buy(self):
+    def test_old_session_fields_do_not_override_invalid_local_buy_protection(self):
         for old_session in ("2020-01-01", "2099-01-01"):
             with self.subTest(old_session=old_session):
                 store = memory_store()
@@ -190,10 +190,12 @@ class OrderRuleTests(unittest.TestCase):
                                                            "signal_confirmed_at": (dt.date.today() - dt.timedelta(days=3)).isoformat()})
                 order["valid_session"] = old_session
                 with patch.object(sim, "trading_time_error", return_value=None):
-                    self.assertEqual(sim.MainWindow.try_execute_pending_orders(matching_window(store, q)), 1)
-                self.assertEqual(order["status"], "FILLED")
+                    self.assertEqual(sim.MainWindow.try_execute_pending_orders(matching_window(store, q)), 0)
+                self.assertEqual(order["status"], "CANCELLED")
                 self.assertEqual(order["qty"], 100)
-                self.assertEqual(store.data["lots"][0]["structure_stop"], 8)
+                self.assertEqual(order["cancel_reason"], "buy_setup_invalidated")
+                self.assertEqual(store.data["lots"], [])
+                self.assertEqual(store.reserved_cash(), 0)
 
     def test_local_confirmation_today_future_or_unknown_waits_without_cancellation(self):
         for day in (dt.date.today().isoformat(), "2099-01-01", "", "bad-date"):
@@ -338,7 +340,7 @@ class RuleSettingsTests(unittest.TestCase):
             main, compact, version = json.loads(result.stdout)
             self.assertEqual(Path(main), Path(directory))
             self.assertEqual(Path(compact), Path(directory) / "StockWidget")
-            self.assertEqual(version, "3.3.0")
+            self.assertEqual(version, sim.APP_VERSION)
 
 
 if __name__ == "__main__":

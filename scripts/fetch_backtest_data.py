@@ -19,10 +19,7 @@ import time
 import requests
 
 
-DEFAULT_SYMBOLS = [
-    "sh688820", "sh688825", "sh603986", "sh688270",
-    "hk01810", "sh688110", "sz300308", "sh688256",
-]
+DEFAULT_SYMBOLS = ["sh000001", "hk01810"]
 URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 PROJECT = Path(__file__).resolve().parents[1]
 SHANGHAI = timezone(timedelta(hours=8))

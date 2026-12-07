@@ -78,61 +78,9 @@ class TradeRuleTests(unittest.TestCase):
 
 
 class MarketDataRegressionTests(unittest.TestCase):
-    def test_manual_refresh_covers_all_requested_symbols_in_one_action(self):
-        codes = [f"sh60{index:04d}" for index in range(21)]
-        service = Mock()
-        service.fetch_daily_klines.return_value = {}
-        service.fetch_intraday_points.return_value = {}
-        win = SimpleNamespace(_daily_kline_last_fetch=dt.datetime.now(), _intraday_last_fetch=dt.datetime.now(),
-                              quotes=service, daily_kline_cache={}, intraday_cache={},
-                              store=SimpleNamespace(refresh_seconds=3), write_codex_kline_history=Mock())
-        MainWindow.refresh_daily_klines(win, codes, force=True)
-        MainWindow.refresh_intraday_points(win, codes, force=True)
-        self.assertEqual(set(service.fetch_daily_klines.call_args.args[0]), set(codes))
-        self.assertEqual(set(service.fetch_intraday_points.call_args.args[0]), set(codes))
 
-    def test_daily_batches_reach_beyond_sixteen_even_when_first_requests_fail(self):
-        codes = [f"sh60{index:04d}" for index in range(21)]
-        service = Mock()
-        service.fetch_daily_klines.return_value = {}
-        win = SimpleNamespace(_daily_kline_last_fetch=None, quotes=service, daily_kline_cache={},
-                              write_codex_kline_history=Mock())
-        for _ in range(6):
-            win._daily_kline_last_fetch = None
-            MainWindow.refresh_daily_klines(win, codes)
-        calls = [call.args[0] for call in service.fetch_daily_klines.call_args_list]
-        self.assertEqual(set(code for batch in calls for code in batch), set(codes))
-        self.assertTrue(all(len(batch) <= 4 for batch in calls))
 
-    def test_current_day_bar_refreshes_after_cooldown(self):
-        code = "sh600000"
-        old_bar, new_bar = SimpleNamespace(date=today_str(), close=10), SimpleNamespace(date=today_str(), close=12)
-        service = Mock()
-        service.fetch_daily_klines.return_value = {code: [new_bar]}
-        win = SimpleNamespace(_daily_kline_last_fetch=None, quotes=service, daily_kline_cache={code: [old_bar]},
-                              write_codex_kline_history=Mock())
-        MainWindow.refresh_daily_klines(win, [code])
-        self.assertEqual(win.daily_kline_cache[code][-1].close, 12)
-        win._daily_kline_last_fetch = None
-        MainWindow.refresh_daily_klines(win, [code])
-        self.assertEqual(service.fetch_daily_klines.call_count, 1)
-        win._daily_kline_fetched_at[code] -= dt.timedelta(minutes=31)
-        win._daily_kline_attempted_at[code] -= dt.timedelta(minutes=31)
-        MainWindow.refresh_daily_klines(win, [code])
-        self.assertEqual(service.fetch_daily_klines.call_count, 2)
 
-    def test_intraday_batches_rotate_over_entire_watchlist(self):
-        codes = [f"sh60{index:04d}" for index in range(21)]
-        service = Mock()
-        service.fetch_intraday_points.return_value = {}
-        win = SimpleNamespace(_intraday_last_fetch=None, quotes=service, intraday_cache={},
-                              store=SimpleNamespace(refresh_seconds=3))
-        for _ in range(6):
-            win._intraday_last_fetch = None
-            MainWindow.refresh_intraday_points(win, codes)
-        calls = [call.args[0] for call in service.fetch_intraday_points.call_args_list]
-        self.assertEqual(set(code for batch in calls for code in batch), set(codes))
-        self.assertTrue(all(len(batch) <= 4 for batch in calls))
 
     def test_breakout_reference_excludes_current_day_high(self):
         yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()

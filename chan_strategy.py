@@ -37,7 +37,8 @@ bottom range's, an explicit conservative rule for excluding contained ranges.
 
 from __future__ import annotations
 
-from datetime import date as Date
+from datetime import date as Date, datetime as DateTime
+from copy import deepcopy
 import math
 from typing import Any
 
@@ -47,6 +48,7 @@ from chan_segments import analyze_segments
 
 STRATEGY_NAME = "缠论日线笔结构实验版"
 MODES = ("third_buy", "second_third", "first_second_third")
+CONFIRMATIONS = ("legacy", "retest")
 _WARNINGS = [
     "实验规则：中枢与买卖点仍为日线笔级代理；特征序列线段只作独立诊断，未实现递归级别及完整缠论三类买卖点。",
     "趋势背驰需两个独立中枢的完整波动区间分离；MACD面积仅作同向笔力度代理，未验证次级别走势完成。",
@@ -55,16 +57,43 @@ _WARNINGS = [
 ]
 
 
+def _bar_timestamp(value: str) -> str:
+    """Strict local-market daily/minute label, without normalising or sorting.
+
+    The caller supplies completed bars of one market and one interval. The
+    timestamp does not prove that a minute bar is closed or imply a recursive
+    Chan level. Time zones, seconds, compact ISO dates and mixed granularities
+    are intentionally outside this input contract.
+    """
+    if not isinstance(value, str):
+        raise ValueError("K线时间必须为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM")
+    try:
+        if len(value) == 10:
+            canonical = Date.fromisoformat(value).isoformat()
+        elif len(value) == 16:
+            canonical = DateTime.fromisoformat(value).isoformat(sep=" ", timespec="minutes")
+        else:
+            raise ValueError
+        if canonical != value:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("K线时间必须为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM") from exc
+    return value
+
+
 def _validated(bars: list[dict]) -> list[dict]:
     result = []
     previous = ""
+    timestamp_length = None
     for index, bar in enumerate(bars):
-        day = str(bar.get("date", ""))
         try:
-            parsed = Date.fromisoformat(day)
+            day = _bar_timestamp(bar.get("date", ""))
         except (ValueError, TypeError) as exc:
-            raise ValueError(f"第 {index + 1} 根K线日期必须为 YYYY-MM-DD") from exc
-        if parsed.isoformat() != day or day <= previous:
+            raise ValueError(f"第 {index + 1} 根K线时间必须为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM") from exc
+        if timestamp_length is not None and len(day) != timestamp_length:
+            raise ValueError("同组K线不能混用日线日期与分钟时间戳")
+        timestamp_length = len(day)
+        if day <= previous:
             raise ValueError("K线日期必须唯一且按时间递增，不能排序后偷偷改写输入")
         values = {}
         for field in ("open", "high", "low", "close"):
@@ -339,18 +368,140 @@ def _divergence_observation(pivots: list[dict], bar: dict, area: list[float]) ->
     return None
 
 
-def analyze_chan(bars: list[dict], mode: str = "third_buy") -> dict[str, Any]:
+def _confirmed_retests(raw: list[dict], structural_events: list[dict]) -> dict:
+    """Replay an explicit post-candidate failed-retest entry subset.
+
+    A structural bottom is a candidate, not proof of recursive lower-level
+    completion. After its confirmation, three *new* standard bars must form
+    another bottom fractal above its protection low. The right raw bar must
+    close above that fractal's middle high. Every raw low is checked first,
+    including bars swallowed by inclusion, and touching protection cancels
+    the candidate. Sell events keep their original time and never wait here.
+
+    This is a causal engineering definition inspired by lesson 108. It does
+    not purport to implement lesson 101's recursive completed movement types.
+    Separate immutable transition rows explain the candidate's later state;
+    future rejection never rewrites the original candidate observation.
+    """
+    by_date: dict[str, list[dict]] = {}
+    for event in structural_events:
+        by_date.setdefault(event["confirmed_date"], []).append(event)
+    standard: list[dict] = []
+    active: dict[str, dict] = {}
+    candidates: list[dict] = []
+    transitions: list[dict] = []
+    signals: list[dict] = []
+    invalidated = confirmed = 0
+
+    def transition(candidate: dict, bar: dict, status: str, reason: str, **evidence) -> None:
+        transitions.append({
+            "candidate_signal_id": candidate["candidate_signal_id"],
+            "candidate_confirmed_date": candidate["candidate_confirmed_date"],
+            "confirmed_date": bar["date"], "status": status,
+            "kind": candidate["kind"], "signal": "buy", "reason": reason,
+            "protection_price": candidate["stop_price"], **evidence,
+        })
+
+    for bar in raw:
+        appended = _append_standard(standard, bar)
+        fractal = _fractal(standard, bar) if appended else None
+        # Price failure has priority over a close recovery within the same
+        # OHLC bar: its low is known by the time a close can confirm anything.
+        for identity, candidate in list(active.items()):
+            if bar["low"] <= candidate["stop_price"]:
+                transition(candidate, bar, "candidate_invalidated",
+                           "后续已收盘K线触及或跌破原回试保护低点，取消买入候选。",
+                           observed_low=bar["low"])
+                del active[identity]
+                invalidated += 1
+                continue
+            if (fractal is None or fractal["kind"] != "bottom"
+                    or standard[-3]["start_date"] <= candidate["candidate_confirmed_date"]
+                    or fractal["low"] <= candidate["stop_price"]
+                    or bar["close"] <= fractal["high"]):
+                continue
+            details = {
+                "method": "post_candidate_failed_retest", "recursive_level_complete": False,
+                "candidate_confirmed_date": candidate["candidate_confirmed_date"],
+                "retest_pivot_date": fractal["pivot_date"],
+                "retest_low": fractal["low"], "retest_high": fractal["high"],
+                "right_bar_close": bar["close"], "required_close_above": fractal["high"],
+                "three_standard_bars_after_candidate": True,
+                "protection_price": candidate["stop_price"],
+                "additional_confirmation_bars": bar["raw_index"] - candidate["candidate_index"],
+            }
+            event = deepcopy(candidate)
+            event.pop("candidate_index")
+            event.update(
+                status="confirmed", confirmation="retest",
+                confirmed_date=bar["date"], reference_price=bar["close"],
+                signal_id=f"{candidate['pattern']}:retest:{bar['date']}:{candidate['pivot_date']}",
+                retest_pivot_date=fractal["pivot_date"], confirmation_details=details,
+                reason=candidate["reason"] + " 原分型仅作候选；确认之后新的三标准K底分型回探未触及原保护低点，右侧K收盘高于回探中间K高点，才确认可执行买入（回探失败工程子集，未验证递归次级别完成）。",
+            )
+            signals.append(event)
+            transition(candidate, bar, "candidate_confirmed",
+                       "后续完整底分型回探失败且收盘回升，确认可执行买入。",
+                       signal_id=event["signal_id"], confirmation_details=deepcopy(details))
+            del active[identity]
+            confirmed += 1
+        # New candidates cannot use the same bar that created them as their
+        # later retest, and a weak close/known low cannot bypass protection.
+        for original in by_date.get(bar["date"], []):
+            if original["signal"] == "sell":
+                signals.append(deepcopy(original))
+                continue
+            candidate = deepcopy(original)
+            candidate.update(
+                status="candidate", confirmation="retest",
+                candidate_signal_id=original["signal_id"],
+                candidate_confirmed_date=original["confirmed_date"],
+                candidate_index=bar["raw_index"],
+                protection_kind=("first_buy_candidate_low" if original["kind"] == "first_buy"
+                                 else "candidate_retest_low"),
+            )
+            visible = deepcopy(candidate)
+            visible.pop("candidate_index")
+            candidates.append(visible)
+            transition(candidate, bar, "candidate_pending",
+                       "原结构分型仅为候选，等待确认后的新底分型回探失败及收盘回升。")
+            stop = candidate.get("stop_price")
+            if stop is None or bar["low"] <= stop:
+                transition(candidate, bar, "candidate_invalidated",
+                           "候选确认时已知K线触及或跌破保护低点，不能建立有效买入候选。",
+                           observed_low=bar["low"])
+                invalidated += 1
+            else:
+                active[candidate["candidate_signal_id"]] = candidate
+    signals.sort(key=lambda event: event["confirmed_date"])
+    pending = []
+    for candidate in active.values():
+        item = deepcopy(candidate)
+        item.pop("candidate_index")
+        pending.append(item)
+    return {
+        "signals": signals, "candidate_history": candidates,
+        "confirmation_history": transitions, "pending_candidates": pending,
+        "confirmation_summary": {"candidate_count": len(candidates), "pending": len(pending),
+                                 "invalidated": invalidated, "confirmed": confirmed},
+    }
+
+
+def analyze_chan(bars: list[dict], mode: str = "third_buy", *, confirmation: str = "legacy") -> dict[str, Any]:
     """Replay completed bars and return today's event plus explicit diagnostics.
 
     ``third_buy`` enables third-buy entries; ``second_third`` also enables
     second-buy proxies; ``first_second_third`` additionally enables structural
     trend-divergence first buys. Structural / divergence exits exist in all.
+    ``legacy`` preserves the original fractal-confirmed baseline. ``retest``
+    treats those buy events as candidates and requires a later failed-retest
+    entry confirmation; ordinary sells retain their original confirmation.
     Invalid data returns ``status='data_error'`` and never yields an order.
     ``signals`` contains only final-date events; ``signal_history`` preserves
     past observations even if future prices extend the last stroke.
     """
     result: dict[str, Any] = {
-        "strategy": STRATEGY_NAME, "mode": mode, "status": "insufficient_data",
+        "strategy": STRATEGY_NAME, "mode": mode, "confirmation": confirmation, "status": "insufficient_data",
         "signal": "wait", "signal_id": "", "pattern": "none",
         "confirmed_date": None, "pivot_date": None, "stop_price": None,
         "reference_price": None, "reason": "至少需要3根已收盘日K，随后等待严格笔结构形成。",
@@ -358,10 +509,17 @@ def analyze_chan(bars: list[dict], mode: str = "third_buy") -> dict[str, Any]:
         "warnings": list(_WARNINGS), "signals": [], "signal_history": [], "observations": [],
         "divergence_history": [], "center_history": [],
         "bar_count": 0, "standard_bar_count": 0,
+        "candidate_history": [], "confirmation_history": [], "pending_candidates": [],
+        "confirmation_summary": {"candidate_count": 0, "pending": 0, "invalidated": 0, "confirmed": 0},
     }
     if mode not in MODES:
         result.update(status="data_error", reason=f"未知模式 {mode!r}；允许 {', '.join(MODES)}。")
         return result
+    if confirmation not in CONFIRMATIONS:
+        result.update(status="data_error", reason=f"未知确认规则 {confirmation!r}；允许 {', '.join(CONFIRMATIONS)}。")
+        return result
+    if confirmation == "retest":
+        result["warnings"].append("回试确认仅延后买入：原分型为候选，等待其后完整底分型回探失败及收盘回升；仍非递归次级别走势完成。卖点不延后。")
     try:
         raw = _validated(bars)
     except (ValueError, TypeError, AttributeError) as exc:
@@ -445,6 +603,10 @@ def analyze_chan(bars: list[dict], mode: str = "third_buy") -> dict[str, Any]:
         stroke["locked_date"] = pivots[index + 2]["sequence_confirmed_date"] if index + 2 < len(pivots) else None
     segment_result = analyze_segments(strokes)
     result["structures"] = {"fractals": fractals, "strokes": strokes, "centers": centers, "segments": segment_result["segments"], "segment_pending": segment_result["pending"], "segment_scope": segment_result["scope"]}
+    if confirmation == "retest":
+        retests = _confirmed_retests(raw, events)
+        events = retests.pop("signals")
+        result.update(retests)
     result["signal_history"] = events
     result["divergence_history"] = divergences
     result["center_history"] = center_history
@@ -456,7 +618,11 @@ def analyze_chan(bars: list[dict], mode: str = "third_buy") -> dict[str, Any]:
         result.update(result["signals"][-1])
     elif len(raw) >= 3:
         result["status"] = "observing" if centers else "forming_structure"
-        if centers and centers[-1]["state"].startswith("awaiting_"):
+        if confirmation == "retest" and result["pending_candidates"]:
+            result["reason"] = f"有 {len(result['pending_candidates'])} 个买入候选，等待其后完整底分型回探失败及右侧收盘回升；尚不是可执行买点。"
+        elif confirmation == "retest" and result["confirmation_history"] and result["confirmation_history"][-1]["confirmed_date"] == raw[-1]["date"] and result["confirmation_history"][-1]["status"] == "candidate_invalidated":
+            result["reason"] = result["confirmation_history"][-1]["reason"]
+        elif centers and centers[-1]["state"].startswith("awaiting_"):
             upward = centers[-1]["state"] == "awaiting_pullback_up"
             result["reason"] = "已向上离开笔中枢代理，等待第一次回试成笔及底分型右侧确认。" if upward else "已向下离开笔中枢代理，等待第一次回抽成笔及顶分型右侧确认。"
         elif result["observations"]:

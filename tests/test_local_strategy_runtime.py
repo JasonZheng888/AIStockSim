@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import StockTradingSim as sim
-from local_strategy_panel import LocalStrategyPanel, describe_evidence
+from local_strategy_panel import LocalStrategyPanel, describe_evidence, local_buy_expiry
 from local_strategy_runtime import completed_bars, next_session, order_quantity, quote_freshness_error, session_close
 
 CALENDAR = {"markets": {"cn": {"closed_dates": [f"2026-10-{day:02d}" for day in range(1, 8)]},
@@ -95,11 +95,11 @@ class LocalOrderLifecycleTests(unittest.TestCase):
         self.assertEqual(host.store.data["pending_orders"][0]["status"], "ACTIVE")
         self.assertEqual(host.store.reserved_cash(), 1000)
 
-    def test_below_stop_fills_buy_instead_of_cancelling(self):
+    def test_below_protection_cancels_invalid_local_buy(self):
         host = self.matching_host(local_order(), market_quote(price=8.5))
-        self.assertEqual(self.run_matching(host), 1)
-        self.assertEqual(host.store.data["pending_orders"][0]["status"], "FILLED")
-        self.assertEqual(host.store.data["lots"][0]["structure_stop"], 9)
+        self.assertEqual(self.run_matching(host), 0)
+        self.assertEqual(host.store.data["pending_orders"][0]["status"], "CANCELLED")
+        self.assertEqual(host.store.data["lots"], [])
 
     def test_stale_quote_and_same_day_signal_wait(self):
         for order, quote in ((local_order(), market_quote(now=NOW-dt.timedelta(days=1))),
@@ -136,12 +136,47 @@ class CandidateAndDispatchTests(unittest.TestCase):
              patch.object(sim, "today_str", return_value=now.date().isoformat()):
             return LocalStrategyPanel._candidate(panel, "sh600000", now, CALENDAR)
 
-    def test_confirmation_day_and_future_wait_but_old_signal_remains_eligible(self):
+    def test_confirmation_waits_then_expires_after_two_market_sessions(self):
         for stamp in (dt.datetime(2026, 9, 30, 15, 6), dt.datetime(2026, 9, 29, 10)):
             self.assertFalse(self.candidate(self.panel_host(stamp), stamp)["eligible"])
         self.assertTrue(self.candidate(self.panel_host())["eligible"])
         later = dt.datetime(2026, 10, 20, 10)
-        self.assertTrue(self.candidate(self.panel_host(later), later)["eligible"])
+        expired = self.candidate(self.panel_host(later), later)
+        self.assertFalse(expired["eligible"])
+        self.assertIn("两交易日有效期已结束", expired["reason"])
+
+    def test_buy_limit_stays_at_confirmation_close_and_expiry_uses_calendar(self):
+        panel = self.panel_host()
+        panel.host.quote_cache["sh600000"] = market_quote(price=12)
+        row = self.candidate(panel)
+        self.assertTrue(row["eligible"])
+        self.assertEqual(row["limit_price"], 10)
+        self.assertEqual(row["local_expires_at"], "2026-10-09T15:05:00")
+        self.assertEqual(row["local_buy_ttl_sessions"], 2)
+        panel.host.store.add_pending_order = Mock()
+        LocalStrategyPanel._submit(panel, row)
+        args = panel.host.store.add_pending_order.call_args
+        self.assertEqual(args.args[3], 10)
+        self.assertEqual(args.kwargs["metadata"]["local_expires_at"], "2026-10-09T15:05:00")
+        self.assertEqual(args.kwargs["metadata"]["local_buy_ttl_sessions"], 2)
+        before = dt.datetime(2026, 10, 9, 15, 4, 59)
+        boundary = dt.datetime(2026, 10, 9, 15, 5)
+        self.assertTrue(self.candidate(self.panel_host(before), before)["eligible"])
+        self.assertFalse(self.candidate(self.panel_host(boundary), boundary)["eligible"])
+        self.assertEqual(local_buy_expiry("2026-09-30", "hk01810", CALENDAR), dt.datetime(2026, 10, 5, 16, 5))
+        self.assertEqual(local_buy_expiry("2026-02-12", "hk01810", CALENDAR), dt.datetime(2026, 2, 16, 12, 5))
+
+    def test_invalidated_signal_cannot_revive_but_user_cancel_stays_repeatable(self):
+        for reason, allowed in (("buy_setup_invalidated", False), ("buy_setup_invalidated_history", False),
+                                ("user_cancelled", True), ("", True)):
+            with self.subTest(reason=reason):
+                panel = self.panel_host(lots=[{"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 10}])
+                panel.host.store.data["pending_orders"] = [local_order(status="CANCELLED", cancel_reason=reason,
+                                                                       local_signal_id="sh600000:fixture-signal")]
+                row = self.candidate(panel)
+                self.assertEqual(row["eligible"], allowed)
+                if not allowed:
+                    self.assertIn("原信号不能重新入场", row["reason"])
 
     def test_existing_holding_and_cancelled_same_signal_allow_manual_repeat(self):
         panel = self.panel_host(lots=[{"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 10}])
@@ -174,6 +209,41 @@ class CandidateAndDispatchTests(unittest.TestCase):
         row = self.candidate(panel, signal={"signal": "wait"})
         self.assertTrue(row["eligible"])
         self.assertEqual(row["quantity"], 100)
+        panel.host.store.add_pending_order = Mock()
+        LocalStrategyPanel._submit(panel, row)
+        metadata = panel.host.store.add_pending_order.call_args.kwargs["metadata"]
+        self.assertEqual(metadata["local_exit_reprice_sessions"], 1)
+        self.assertNotIn("local_expires_at", metadata)
+
+    def test_stop_candidate_targets_only_the_triggered_batch(self):
+        lots = [{"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 10,
+                 "local_signal_id": "low", "structure_stop": 7},
+                {"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 12,
+                 "local_signal_id": "high", "structure_stop": 11}]
+        panel = self.panel_host(lots=lots)
+        row = self.candidate(panel, signal={"signal": "wait"})
+        self.assertTrue(row["eligible"])
+        self.assertEqual(row["quantity"], 100)
+        self.assertEqual(row["target_lot_ids"], [lots[1]["lot_id"]])
+        LocalStrategyPanel._submit(panel, row)
+        order = panel.host.store.active_pending_orders()[0]
+        self.assertEqual(order["lot_allocations"], {lots[1]["lot_id"]: 100})
+        later = {"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 15,
+                 "local_signal_id": "later", "structure_stop": 13}
+        panel.host.store.data["lots"].append(later)
+        with patch.object(sim, "today_str", return_value=NOW.date().isoformat()):
+            panel.host.store.sell(panel.host.quote_cache["sh600000"], 100, pending_order_id=order["id"])
+        self.assertEqual([lot["local_signal_id"] for lot in panel.host.store.data["lots"]], ["low", "later"])
+
+    def test_armed_t_plus_one_batch_does_not_exit_other_additions(self):
+        lots = [{"code": "sh600000", "qty": 100, "buy_date": "2026-09-30", "buy_price": 10,
+                 "local_signal_id": "armed", "structure_stop": 9, "stop_triggered": True},
+                {"code": "sh600000", "qty": 200, "buy_date": "2026-09-30", "buy_price": 10,
+                 "local_signal_id": "untriggered", "structure_stop": 7}]
+        row = self.candidate(self.panel_host(lots=lots), signal={"signal": "wait"})
+        self.assertTrue(row["eligible"])
+        self.assertEqual(row["quantity"], 100)
+        self.assertEqual(row["target_lot_ids"], [lots[0]["lot_id"]])
 
     def test_automatic_dispatch_once_survives_restart_and_cancel_manual_repeat_allowed(self):
         panel = self.panel_host()

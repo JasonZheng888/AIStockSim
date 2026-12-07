@@ -124,6 +124,41 @@ class BacktestTests(unittest.TestCase):
         self.assertEqual(result["orders"][1]["fill_price"], 7)
         self.assertEqual(result["open_position"]["quantity"], 100)
 
+    def test_open_stop_cash_retries_at_favorable_open_not_outside_bar_limit(self):
+        def two_entries(prefix, mode):
+            row = prefix[-1]
+            return {"signals": [dict(signal="buy", kind="third_buy", signal_id=f"buy-{i}",
+                                     confirmed_date=row["date"], reference_price=row["close"],
+                                     stop_price=9 if i == 0 else 0) for i in range(2)] if len(prefix) == 1 else []}
+        rows = [bar(1, high=10, low=10), bar(2, high=10, low=8, close=8),
+                bar(3, open_=7, close=7, high=8, low=6)]
+        result = run_backtest(rows, "sh600000", start="2026-09-01", initial_cash=1000,
+                              cost_bps=0, signal_fn=two_entries)
+        buy = result["orders"][1]
+        self.assertEqual(buy["limit_price"], 10)
+        self.assertEqual((buy["fill_date"], buy["fill_price"], buy["fill_phase"]), ("2026-09-03", 7, "open"))
+        self.assertEqual(result["open_position"]["quantity"], 100)
+
+    def test_future_intraday_sale_proceeds_cannot_fund_same_bar_buy(self):
+        def simultaneous_exit_entry(prefix, mode):
+            row = prefix[-1]
+            actions = ("buy",) if len(prefix) == 1 else ("sell", "buy") if len(prefix) == 2 else ()
+            return {"signals": [dict(signal=action, kind="third_" + action,
+                                     signal_id=f"{action}-{len(prefix)}", confirmed_date=row["date"],
+                                     reference_price=row["close"], stop_price=0) for action in actions]}
+        rows = [bar(1), bar(2), bar(3, volume=0), bar(4, open_=9, close=9, high=11, low=8)]
+        result = run_backtest(rows, "sh600000", start="2026-09-01", initial_cash=1000,
+                              cost_bps=0, signal_fn=simultaneous_exit_entry)
+        self.assertEqual(result["orders"][1]["fill_phase"], "intraday")
+        self.assertEqual(result["orders"][2]["status"], "ACTIVE")
+        self.assertEqual(result["orders"][2]["wait_reason"], "insufficient_cash_for_requested_quantity")
+        self.assertEqual(result["equity_curve"][-1]["cash"], 1000)
+
+    def test_invalid_custom_lot_rule_fails_before_execution(self):
+        for rule in ((200, 0), (200, True), (200.5, 1), (200, .5), (200, float("nan"))):
+            with self.subTest(rule=rule), self.assertRaises(ValueError):
+                self.run_case([bar(1)], {}, lot_rule=rule)
+
     def test_all_sell_signal_types_exit_multiple_lots_next_day(self):
         for kind in ("first_sell", "second_sell", "third_sell", "range_divergence_sell"):
             with self.subTest(kind=kind):

@@ -23,3 +23,7 @@ SW_config.json
 
 # Local packaged binaries are better published through GitHub Releases.
 *.exe
+preview/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

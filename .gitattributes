@@ -1,0 +1,2 @@
+# Keep the fixed upstream source and license byte-for-byte on Windows too.
+third_party/vnpy_event/* -text
